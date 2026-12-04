@@ -1,10 +1,10 @@
 ---
 trdd-id: O2HBGX8R
 title: Per-repository commit time for exported timestamps
-column: todo
-status: tasked
+column: complete
+status: archived
 created: 2026-12-04T23:56:10+0100
-updated: 2026-12-04T23:56:10+0100
+updated: 2026-12-05T00:00:09+0100
 current-owner: user
 created-by: user
 task-type: bugfix
@@ -15,6 +15,7 @@ mandated-by: none
 approved: true
 approval-judge: user
 approval-datetime: 2026-12-04T23:56:10+0100
+implementation-commits: [5d557c6]
 ---
 
 # Per-repository commit time for exported timestamps
@@ -28,3 +29,11 @@ Related: os.utime runs before create_zip, and ZipInfo.from_file copies st_mtime,
 ## Approval log
 
 - 2026-12-04T23:56:10+0100 — MANDATE issued by user (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+- 2026-12-05T00:00:09+0100 — COMPLETE by user. fixed in 5d557c6: per-repository commit epoch, mtime test, utime-before-ZIP ordering.
+
+## Acceptance criteria
+
+- [x] write_export resolves a commit epoch per repository, not one global epoch
+- [x] each exported file is stamped from its own node repository epoch
+- [x] a test asserts the stamped mtime equals the commit epoch
+- [x] os.utime runs before create_zip so ZIP entries inherit the commit time

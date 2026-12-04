@@ -745,9 +745,9 @@ def write_export(
             raise DownloadError(
                 f"Directory names collide on this filesystem: {'/'.join(parts)!r}"
             ) from error
-        if parts:
-            print(f"  {target}  OK", flush=True)
     lfs_files = 0
+    stamped_files = 0
+    unstamped_repositories = []
     lfs_checked = False
     for node, output_parts in files:
         repository = node.repository
@@ -814,9 +814,12 @@ def write_export(
                     )
 
                 create_file_atomically(target, permissions, fill)
-            if commit_times.get(repository) is not None:
-                export_epoch = commit_times[repository]
+            export_epoch = commit_times.get(repository)
+            if export_epoch is not None:
                 os.utime(target, (export_epoch, export_epoch))
+                stamped_files += 1
+            elif repository not in unstamped_repositories:
+                unstamped_repositories.append(repository)
             if file_modes is not None:
                 file_modes["/".join(output_parts)] = permissions
             if line_endings is not None and data is not None and pointer is None:
@@ -844,11 +847,21 @@ def write_export(
         except (OSError, ValueError) as error:
             print(f"  {target}  ERROR: {error}", flush=True)
             raise
-    print(
-        "\nTimestamps: every file carries the exported commit's time; Git "
-        "stores no per-file modification time.",
-        flush=True,
-    )
+    # Reports only what was applied: claiming the commit time for a file the
+    # export could not stamp would be a statement the run never made true.
+    total_files = len(files)
+    if stamped_files:
+        print(
+            f"\nTimestamps: {stamped_files} of {total_files} file(s) carry the "
+            "exported commit's time; Git stores no per-file modification time.",
+            flush=True,
+        )
+    for repository in unstamped_repositories:
+        print(
+            f"  {repository.url}: commit time could not be resolved, so its "
+            "files keep the time the export wrote them.",
+            flush=True,
+        )
     print(
         "Not preserved on any platform: owner and group, ACLs and extended "
         "attributes, inode change and creation time."

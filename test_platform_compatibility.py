@@ -483,5 +483,63 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
 
 
+class ExportReportingTests(unittest.TestCase):
+    """What the run tells the user about each file it processed."""
+
+    def _run(self, epoch=1700000000, mode="100644"):
+        repository = mock.Mock()
+        repository.cache = Path("/repo")
+        repository.environment = {}
+        repository.url = "https://example.invalid/repo.git"
+        repository.filters = {"a.txt": "unspecified"}
+        repository.commit_time.return_value = epoch
+        repository.read.return_value = b"1"
+        repository.blob.return_value = b"x\n"
+
+        node = mock.Mock()
+        node.repository = repository
+        node.local_parts = ("a.txt",)
+        node.oid = "a.txt"
+        node.mode = mode
+
+        resolver = mock.Mock()
+        resolver.runner = mock.Mock()
+        resolver.resolved_links = ()
+        resolver.mounts = ()
+        resolver.plan.return_value = ({()}, [(node, ("a.txt",))])
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
+            destination = Path(temporary) / "out"
+            printed = []
+            with mock.patch(
+                "builtins.print", side_effect=lambda *a, **k: printed.append(a[0])
+            ):
+                subject.write_export(resolver, (), destination)
+        return printed
+
+    def test_the_mode_annotation_names_the_git_mode(self):
+        for mode, expected in (("100644", "[mode 0644]"), ("100755", "[mode 0755]")):
+            with self.subTest(mode=mode):
+                self.assertTrue(
+                    any(expected in line for line in self._run(mode=mode)),
+                    expected,
+                )
+
+    def test_the_summary_states_only_files_that_were_stamped(self):
+        printed = self._run()
+        self.assertTrue(
+            any("1 of 1 file(s) carry the exported commit" in line for line in printed),
+            printed,
+        )
+
+    def test_an_unresolvable_commit_time_is_named_not_claimed(self):
+        printed = self._run(epoch=None)
+        self.assertFalse(
+            any("carry the exported commit" in line for line in printed), printed
+        )
+        self.assertTrue(
+            any("could not be resolved" in line for line in printed), printed
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
