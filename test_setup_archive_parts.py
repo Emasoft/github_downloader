@@ -390,6 +390,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("advisory reminder to run --setup-git", flat)
         self.assertIn('-o DIR" and "-oDIR" all mean the same thing', flat)
         self.assertIn("Long options are never abbreviated", flat)
+        self.assertIn("a trailing space or period", flat)
+        self.assertIn("Line endings are never rewritten", flat)
         self.assertIn("130 interrupted with Ctrl-C.", flat)
 
     def test_normal_mode_prints_advisory_and_continues(self):

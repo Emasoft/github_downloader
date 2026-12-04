@@ -133,11 +133,50 @@ handled explicitly. Git executable modes are written directly into ZIP
 metadata, including when the host filesystem cannot represent Unix modes.
 
 Filesystem restrictions still apply. Windows cannot represent every filename
-allowed on Linux. On case-insensitive Windows or macOS volumes, names such as
-`README` and `readme` may collide. Unsupported names and collisions fail rather
-than silently dropping content. Very long paths depend on operating-system,
-filesystem, and Git configuration. Creating a ZIP does not bypass those
-restrictions, because the export is assembled as a folder first.
+allowed on Linux. Unsupported names and collisions fail rather than silently
+dropping content. Every check runs before anything is written, so a rejected
+export leaves no partial directory behind.
+
+Checked on every host, whatever the destination:
+
+- **Component length.** A single path component over 255 bytes is refused. The
+  limit is counted in bytes, which is the `ext4` rule and at least as strict as
+  the 255-unit rule of APFS and HFS+, so a name that passes here passes on
+  Linux, macOS and Windows. This counts bytes, not characters: 85 CJK
+  characters reach the limit.
+- **Control characters.** Refused, except TAB. A name with a newline, bell or
+  escape produces a file that most tools cannot open again.
+- **Trailing space or period.** Refused. APFS and `ext4` store `trail ` beside
+  `trail` as two files; Windows strips the trailing space and the two collapse
+  into one, so a POSIX export could not be copied to Windows intact. A
+  *leading* space is kept, since every hosted filesystem preserves it.
+- **Invisible formatting characters.** Refused: zero-width space, bidi
+  overrides, the byte-order mark and similar. They render as nothing, so two
+  files can look identical in a listing, and a right-to-left override can
+  disguise a file extension.
+- **Case and Unicode-normalization collisions.** `README.md` beside
+  `readme.md`, or an NFC `café` beside its NFD twin, cannot coexist on a
+  default Windows or macOS volume. Both are detected on the finished export
+  plan, which is the only point where a subtree's full sibling set is known;
+  the failure names both tracked paths.
+
+Everything else is the destination's decision:
+
+- Paths longer than the operating system's limit depend on operating-system,
+  filesystem, and Git configuration. Creating a ZIP does not bypass it, because
+  the export is assembled as a folder first.
+- `--output` is checked as a folder name and with its `.zip` suffix, so a name
+  that fits but whose archive name does not is refused up front.
+
+**Line endings are never rewritten.** Git stores each blob's terminators
+verbatim and the export writes them verbatim, because files are opened in
+binary mode and no text decoding happens anywhere in the write path. A file
+committed with CRLF arrives with CRLF, and a file with mixed endings arrives
+mixed. `detect_line_endings` reports `lf`, `crlf`, `cr` or `mixed` for a text
+payload and returns nothing for binary content, so a file that needs fixing can
+be identified; the downloader itself will not change it. If you want line
+endings normalized, do it after the export with a tool that states what it
+changes.
 
 ## GitHub setup
 
@@ -378,9 +417,11 @@ The command fails instead of producing a success ZIP for unresolved references:
   git-annex and its storage backend; this downloader does not hydrate them.
 - Unsupported custom Git smudge filters, such as a filter requiring a key or
   an application-specific decoder.
-- Filenames that the destination filesystem cannot represent, including
-  collisions on case-insensitive filesystems. Windows device names, drive
-  prefixes, alternate data streams, and invalid path characters are rejected.
+- Filenames that no portable export can hold: a component over 255 bytes, a
+  control character, a trailing space or period, an invisible formatting
+  character, a case or Unicode-normalization collision, a Windows device name,
+  a drive prefix, an alternate data stream, or a Windows-invalid path
+  character. See [platform compatibility](#platform-compatibility).
 
 Git never receives files that were never committed, ignored local build
 outputs, local-only data, or empty directories that have no recorded tree
