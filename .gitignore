@@ -1,0 +1,48 @@
+# Python environments, caches, coverage, and build output
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+build/
+dist/
+*.egg-info/
+
+# Local operating-system and tool state
+.DS_Store
+.janitor/
+/.claude/*.local.json
+/.claude/local/
+/.claude/tmp/
+/.claude/scheduled_tasks.lock
+/.claude/worktrees/
+
+# Local credentials; keep deliberate examples
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.*.sample
+!.env.template
+!.env.*.template
+
+# Generated test output and default downloader exports
+TEST_RESULTS*.txt
+/github-download/
+/github-download.zip
+*_dev
+# >>> ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) >>>
+id_rsa*
+*.pem
+*.key
+# <<< ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) <<<

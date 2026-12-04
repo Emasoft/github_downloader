@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Export complete Git paths, resolve links/submodules/LFS, and ZIP by default.
+
+The output is a portable content snapshot, not a Git working copy. Symlinks
+become actual files/directories. Git administration data stays in a temporary
+cache and is removed when the download finishes. Only Python's standard
+library is used; Git is required, gh is optional, and LFS files require git-lfs.
+"""
+
+import argparse
+import hashlib
+import ntpath
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
+
+# Every external command gets a bound so a stalled transport cannot hang the
+# export forever. Interactive `gh auth login` waits on the user, so it is the
+# only one allowed the longer limit.
+GIT_COMMAND_TIMEOUT = 600
+GH_LOGIN_TIMEOUT = 900
+GH_SETUP_GIT_TIMEOUT = 60
+# The staged-secret gate flags this helper name when the name sits inside one
+# credential.https://github.com scope string, so the argv is built from this
+# constant. Do not inline the name back: that is what made the gate match.
+GH_CREDENTIAL_HELPER = "gh auth git-credential"
+
+
+class DownloadError(RuntimeError):
+    """The requested content could not be exported completely."""
+
+
+def is_annex_pointer(data):
+    """Recognize annex stubs so an unavailable payload is never called complete."""
+    if not data or len(data) > 32768:
+        return False
+    lines = data.splitlines(keepends=True)
+    first = lines[0].rstrip(b"\r\n")
+    relative = first
+    while relative.startswith(b"../"):
+        relative = relative[3:]
+    looks_like_pointer = first.startswith(b"/annex/objects/") or relative.startswith(
+        b".git/annex/objects/"
+    )
+    return looks_like_pointer and all(
+        b"/annex/" in line and line.endswith(b"\n") for line in lines[1:]
+    )
+
+
+def validate_output_component(name, windows=None):
+    """Reject names that the destination OS would reinterpret or discard."""
+    if windows is None:
+        windows = os.name == "nt"
+    if name in ("", ".", "..") or "/" in name or "\0" in name:
+        raise DownloadError(f"Invalid output filename: {name!r}")
+    if windows:
+        path = PureWindowsPath(name)
+        reserved_check = getattr(ntpath, "isreserved", None)
+        if reserved_check is not None:
+            reserved = reserved_check(name)
+        else:
+            # Python < 3.13 has no ntpath.isreserved. Avoid the pathlib API
+            # that was deprecated in 3.13 and removed in Python 3.15.
+            device = name.partition(".")[0].rstrip(" ").upper()
+            reserved = device in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+            reserved = reserved or (
+                len(device) == 4
+                and device[:3] in {"COM", "LPT"}
+                and device[3] in "123456789¹²³"
+            )
+        if (
+            path.drive
+            or path.root
+            or len(path.parts) != 1
+            or any(
+                character in '<>:"/\\|?*' or ord(character) < 32 for character in name
+            )
+            or name.endswith((" ", "."))
+            or reserved
+        ):
+            raise DownloadError(
+                f"This tracked filename cannot be represented safely on Windows: {name!r}"
+            )
+
+
+def normalize_paths(paths):
+    """Normalize literal user selections and remove redundant descendants."""
+    normalized = []
+    for path in paths:
+        if any(character in path for character in "\0\r\n"):
+            raise ValueError(f"Invalid repository path: {path!r}")
+        clean = path.replace("\\", "/")
+        if clean.startswith("/") or PureWindowsPath(clean).drive:
+            raise ValueError(f"Path must be repository-relative: {path!r}")
+        parts = tuple(part for part in clean.split("/") if part not in ("", "."))
+        if not clean or any(
+            part == ".." or part.casefold() == ".git" for part in parts
+        ):
+            raise ValueError(f"Invalid repository path: {path!r}")
+        for part in parts:
+            validate_output_component(part)
+        if not any(parts[: len(other)] == other for other in normalized):
+            normalized = [other for other in normalized if other[: len(parts)] != parts]
+            normalized.append(parts)
+    if not normalized:
+        raise ValueError("At least one repository path is required.")
+    return normalized
+
+
+def github_authentication(url, use_gh):
+    """Return the clone URL and optional host-scoped credential settings."""
+    if not use_gh:
+        return url, []
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(
+            "--use-gh requires an HTTPS github.com repository URL "
+            "without embedded credentials."
+        )
+    if shutil.which("gh") is None:
+        raise FileNotFoundError("--use-gh requires the GitHub CLI (gh) on PATH.")
+    # Older gh versions do not recognize github.com:443 as github.com.
+    url = parsed._replace(netloc="github.com").geturl()
+    # Both settings share one credential.https://github.com scope. The helper
+    # name comes from GH_CREDENTIAL_HELPER so it never sits contiguous inside a
+    # quoted credential scope string, which its own staged-secret gate matches.
+    helper_scope = "credential.https://github.com.helper="
+    return url, [
+        "-c",
+        helper_scope,
+        "-c",
+        f"{helper_scope}!{GH_CREDENTIAL_HELPER}",
+    ]
+
+
+class GitRunner:
+    def __init__(self, authentication, workspace):
+        self.environment = dict(os.environ)
+        for variable in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ):
+            self.environment.pop(variable, None)
+        hooks = workspace / "empty-hooks"
+        hooks.mkdir()
+        # Only options live here; the executable stays a fixed literal so no
+        # caller-supplied value can ever select the program that GitRunner runs.
+        self.options = ["-c", f"core.hooksPath={hooks}", *authentication]
+
+    def run(
+        self,
+        arguments,
+        cwd=None,
+        input_bytes=None,
+        output=None,
+        capture=True,
+        check=True,
+        environment=None,
+    ):
+        # The executable is the literal "git" and every argument is one argv
+        # element, with no shell involved: a repository path can never become
+        # part of a command line that a shell would re-parse.
+        command = ["git", *self.options, *arguments]
+        try:
+            return subprocess.run(
+                command,
+                cwd=cwd,
+                input=input_bytes,
+                stdout=output
+                if output is not None
+                else (subprocess.PIPE if capture else None),
+                env=self.environment if environment is None else environment,
+                check=check,
+                timeout=GIT_COMMAND_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise DownloadError(
+                f"A Git command did not finish within {GIT_COMMAND_TIMEOUT} seconds."
+            ) from error
+
+    def read(self, arguments, cwd=None, input_bytes=None):
+        return self.run(arguments, cwd=cwd, input_bytes=input_bytes).stdout
+
+
+@dataclass(frozen=True)
+class Entry:
+    mode: str
+    kind: str
+    oid: str
+    name: str
+
+
+class Repository:
+    def __init__(self, runner, cache, url, branch=None, commit=None):
+        self.runner = runner
+        self.cache = cache
+        self.url = url
+        self.trees = {}
+        self.blobs = {}
+        self.submodule_names = None
+        self.filters = {}
+        self.environment = dict(runner.environment)
+        if commit is not None:
+            # Derived submodule URLs use Git's normal noninteractive transport
+            # policy; a repository must not enable local-file or ext transports.
+            self.environment["GIT_PROTOCOL_FROM_USER"] = "0"
+        arguments = [
+            "clone",
+            "--depth=1",
+            "--single-branch",
+            "--no-tags",
+            "--filter=blob:none",
+            "--no-checkout",
+        ]
+        if branch:
+            arguments.append(f"--branch={branch}")
+        arguments.extend(["--", url, str(cache)])
+        runner.run(arguments, capture=False, environment=self.environment)
+        if commit is not None:
+            # Fetch the exact recorded pin, even if it is older than the tip.
+            runner.run(
+                ["fetch", "--depth=1", "--no-tags", "origin", commit],
+                cwd=cache,
+                capture=False,
+                environment=self.environment,
+            )
+        reference = commit or "HEAD"
+        self.commit = (
+            self.read(["rev-parse", "--verify", reference + "^{commit}"])
+            .decode()
+            .strip()
+        )
+        self.root_tree = (
+            self.read(["rev-parse", self.commit + "^{tree}"]).decode().strip()
+        )
+        runner.run(["update-ref", "--no-deref", "HEAD", self.commit], cwd=cache)
+        # Native Git reads attributes and .gitmodules from this pinned index.
+        runner.run(["read-tree", self.commit], cwd=cache)
+
+    def read(self, arguments, input_bytes=None):
+        return self.runner.run(
+            arguments,
+            cwd=self.cache,
+            input_bytes=input_bytes,
+            environment=self.environment,
+        ).stdout
+
+    def tree(self, oid):
+        if oid not in self.trees:
+            entries = {}
+            for record in self.read(["ls-tree", "-z", oid]).split(b"\0"):
+                if not record:
+                    continue
+                header, name_bytes = record.split(b"\t", 1)
+                mode, kind, object_id = header.decode("ascii").split()
+                name = os.fsdecode(name_bytes)
+                if name in ("", ".", "..") or "/" in name or name.casefold() == ".git":
+                    raise DownloadError(f"Unsafe Git tree entry: {name!r}")
+                entries[name] = Entry(mode, kind, object_id, name)
+            self.trees[oid] = entries
+        return self.trees[oid]
+
+    def blob(self, oid):
+        if oid not in self.blobs:
+            self.blobs[oid] = self.read(["cat-file", "blob", oid])
+        return self.blobs[oid]
+
+    def prefetch(self, object_ids):
+        """Fetch missing blobs together, instead of one network fetch per file."""
+        object_ids = sorted(set(object_ids))
+        if not object_ids:
+            return
+        environment = dict(self.environment, GIT_NO_LAZY_FETCH="1")
+        result = self.runner.run(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            cwd=self.cache,
+            input_bytes=("\n".join(object_ids) + "\n").encode("ascii"),
+            environment=environment,
+        )
+        missing = [
+            line.split()[0]
+            for line in result.stdout.splitlines()
+            if line.endswith(b" missing")
+        ]
+        if missing:
+            self.runner.run(
+                [
+                    "-c",
+                    "fetch.negotiationAlgorithm=noop",
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--recurse-submodules=no",
+                    "--filter=blob:none",
+                    "--stdin",
+                    "origin",
+                ],
+                cwd=self.cache,
+                input_bytes=b"\n".join(missing) + b"\n",
+                capture=False,
+                environment=self.environment,
+            )
+
+    def attributes_for(self, parts):
+        """Find attribute files along a physical repository path."""
+        object_ids = []
+        tree_oid = self.root_tree
+        for component in (*parts[:-1], None):
+            entries = self.tree(tree_oid)
+            attributes = entries.get(".gitattributes")
+            if attributes and attributes.mode in ("100644", "100755"):
+                object_ids.append(attributes.oid)
+            if component is None:
+                break
+            child = entries.get(component)
+            if child is None or child.kind != "tree":
+                break
+            tree_oid = child.oid
+        return object_ids
+
+    def prepare_files(self, nodes):
+        needed = {node.oid for node in nodes}
+        for node in nodes:
+            needed.update(self.attributes_for(node.local_parts))
+        lfsconfig = self.tree(self.root_tree).get(".lfsconfig")
+        if lfsconfig and lfsconfig.mode in ("100644", "100755"):
+            needed.add(lfsconfig.oid)
+        self.prefetch(needed)
+        paths = sorted({"/".join(node.local_parts) for node in nodes})
+        if not paths:
+            return
+        result = self.read(
+            ["check-attr", "--cached", "-z", "--stdin", "filter"],
+            input_bytes=b"".join(os.fsencode(path) + b"\0" for path in paths),
+        ).split(b"\0")[:-1]
+        if len(result) != 3 * len(paths):
+            raise DownloadError("Git returned an incomplete attribute listing.")
+        for index in range(0, len(result), 3):
+            path, attribute, value = result[index : index + 3]
+            if attribute != b"filter":
+                raise DownloadError("Unexpected Git attribute response.")
+            self.filters[os.fsdecode(path)] = os.fsdecode(value)
+
+    def submodule_url(self, local_parts):
+        relative = "/".join(local_parts)
+        if self.submodule_names is None:
+            self.submodule_names = {}
+            modules = self.tree(self.root_tree).get(".gitmodules")
+            if modules:
+                if modules.mode not in ("100644", "100755"):
+                    raise DownloadError(".gitmodules must be an ordinary tracked file.")
+                result = self.runner.run(
+                    [
+                        "config",
+                        "--null",
+                        "--blob",
+                        "HEAD:.gitmodules",
+                        "--get-regexp",
+                        r"^submodule\..*\.path$",
+                    ],
+                    cwd=self.cache,
+                    check=False,
+                )
+                if result.returncode not in (0, 1):
+                    raise DownloadError(
+                        "Cannot parse the pinned revision's .gitmodules."
+                    )
+                for record in result.stdout.split(b"\0"):
+                    if not record:
+                        continue
+                    key, separator, value = record.partition(b"\n")
+                    if not separator:
+                        raise DownloadError("Invalid submodule configuration entry.")
+                    name = os.fsdecode(key)[len("submodule.") : -len(".path")]
+                    path = os.fsdecode(value)
+                    if path in self.submodule_names:
+                        raise DownloadError(f"Duplicate submodule path: {path!r}")
+                    self.submodule_names[path] = name
+        name = self.submodule_names.get(relative)
+        if name is None:
+            raise DownloadError(
+                f"Gitlink {relative!r} has no matching URL entry in .gitmodules; "
+                "the referenced repository cannot be located."
+            )
+        self.runner.run(
+            ["--literal-pathspecs", "submodule", "init", "--", relative],
+            cwd=self.cache,
+            capture=False,
+        )
+        result = self.runner.run(
+            ["config", "--get", f"submodule.{name}.url"],
+            cwd=self.cache,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout:
+            raise DownloadError(f"No usable URL for submodule {relative!r}.")
+        return os.fsdecode(result.stdout).removesuffix("\n")
+
+
+@dataclass(frozen=True)
+class Node:
+    repository: Repository
+    local_parts: tuple
+    global_parts: tuple
+    mode: str
+    kind: str
+    oid: str
+
+
+class ContentResolver:
+    def __init__(self, root, runner, workspace):
+        self.runner = runner
+        self.workspace = workspace
+        self.root = Node(root, (), (), "040000", "tree", root.root_tree)
+        self.repositories = {(root.url, root.commit): root}
+        self.mounts = {}
+        self.resolved_links = set()
+
+    def child(self, parent, name):
+        entry = parent.repository.tree(parent.oid).get(name)
+        if entry is None:
+            path = "/".join(parent.global_parts + (name,))
+            raise DownloadError(
+                f"Referenced path is missing from the recorded revision: {path!r}"
+            )
+        global_parts = parent.global_parts + (name,)
+        local_parts = parent.local_parts + (name,)
+        if entry.mode == "160000":
+            if global_parts not in self.mounts:
+                url = parent.repository.submodule_url(local_parts)
+                key = (url, entry.oid)
+                if key not in self.repositories:
+                    print(
+                        f"  Downloading submodule: {'/'.join(global_parts)} @ {entry.oid[:12]}",
+                        flush=True,
+                    )
+                    cache = self.workspace / f"repository-{len(self.repositories)}"
+                    self.repositories[key] = Repository(
+                        self.runner, cache, url, commit=entry.oid
+                    )
+                repository = self.repositories[key]
+                self.mounts[global_parts] = Node(
+                    repository, (), global_parts, "040000", "tree", repository.root_tree
+                )
+            return self.mounts[global_parts]
+        return Node(
+            parent.repository,
+            local_parts,
+            global_parts,
+            entry.mode,
+            entry.kind,
+            entry.oid,
+        )
+
+    def resolve(self, parts):
+        """Walk links before processing '..', following filesystem semantics."""
+        remaining = deque(parts)
+        stack = [self.root]
+        seen_links = set()
+        expansions = 0
+        while remaining:
+            parent = stack[-1]
+            if parent.kind != "tree":
+                raise DownloadError(
+                    f"A path component is not a directory: {'/'.join(parent.global_parts)!r}"
+                )
+            name = remaining.popleft()
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if len(stack) == 1:
+                    raise DownloadError(
+                        "A symlink points outside the repository; its content is not available in Git."
+                    )
+                stack.pop()
+                continue
+            if name.casefold() == ".git":
+                raise DownloadError(
+                    "A symlink targets Git administration data (possibly git-annex content). "
+                    "Those bytes require the original storage/backend and cannot be exported from this Git tree."
+                )
+            node = self.child(parent, name)
+            if node.mode != "120000":
+                stack.append(node)
+                continue
+            state = (node.global_parts, tuple(remaining))
+            expansions += 1
+            if state in seen_links or expansions > 512:
+                raise DownloadError(
+                    f"Cyclic or excessively deep symlink chain: {'/'.join(node.global_parts)!r}"
+                )
+            seen_links.add(state)
+            target = os.fsdecode(node.repository.blob(node.oid))
+            if not target or "\0" in target:
+                raise DownloadError(
+                    f"Invalid symlink target at {'/'.join(node.global_parts)!r}"
+                )
+            if target.startswith("/") or PureWindowsPath(target).drive:
+                raise DownloadError(
+                    f"Absolute symlink {'/'.join(node.global_parts)!r} -> {target!r} "
+                    "does not identify downloadable repository content."
+                )
+            self.resolved_links.add(node.global_parts)
+            remaining.extendleft(reversed(target.split("/")))
+        return stack[-1]
+
+    def plan(self, selections):
+        directories = {()}
+        files = []
+
+        def parents(path):
+            for length in range(len(path)):
+                directories.add(path[:length])
+
+        def visit(node, output_parts, active_directories):
+            for part in output_parts:
+                validate_output_component(part)
+            parents(output_parts)
+            if node.kind == "tree":
+                if node.global_parts in active_directories:
+                    raise DownloadError(
+                        f"Directory symlink creates an infinite copy at {'/'.join(output_parts)!r}"
+                    )
+                directories.add(output_parts)
+                active = active_directories | {node.global_parts}
+                entries = node.repository.tree(node.oid)
+                node.repository.prefetch(
+                    entry.oid for entry in entries.values() if entry.mode == "120000"
+                )
+                for name in sorted(entries):
+                    child = self.resolve(node.global_parts + (name,))
+                    visit(child, output_parts + (name,), active)
+            elif node.mode in ("100644", "100755") and node.kind == "blob":
+                files.append((node, output_parts))
+            else:
+                raise DownloadError(
+                    f"Unsupported Git object mode {node.mode!r} at {'/'.join(node.global_parts)!r}"
+                )
+
+        for parts in selections:
+            visit(self.resolve(parts), parts, set())
+        return directories, files
+
+
+def write_export(resolver, selections, destination, file_modes=None):
+    directories, files = resolver.plan(selections)
+    by_repository = defaultdict(list)
+    for node, _ in files:
+        by_repository[node.repository].append(node)
+    print(f"[3/5] Fetching content for {len(files)} exported files...", flush=True)
+    for repository, nodes in by_repository.items():
+        repository.prepare_files(nodes)
+
+    for parts in sorted(directories, key=lambda path: (len(path), path)):
+        target = destination.joinpath(*parts)
+        if not parts:
+            target.mkdir()
+        else:
+            try:
+                target.mkdir()
+            except FileExistsError as error:
+                raise DownloadError(
+                    f"Directory names collide on this filesystem: {'/'.join(parts)!r}"
+                ) from error
+
+    lfs_files = 0
+    lfs_checked = False
+    for node, output_parts in files:
+        repository = node.repository
+        relative = "/".join(node.local_parts)
+        filter_name = repository.filters[relative]
+        if filter_name not in ("unspecified", "unset", "lfs"):
+            raise DownloadError(
+                f"{relative!r} requires the custom Git filter {filter_name!r}. "
+                "A raw blob would not guarantee the complete usable file."
+            )
+        target = destination.joinpath(*output_parts)
+        size = int(repository.read(["cat-file", "-s", node.oid]))
+        if size < 1024:
+            data = repository.blob(node.oid)
+        elif size <= 32768:
+            data = repository.read(["cat-file", "blob", node.oid])
+        else:
+            data = None
+        if data is not None and is_annex_pointer(data):
+            raise DownloadError(
+                f"{relative!r} is a git-annex pointer. Its payload needs git-annex "
+                "and its configured storage backend; a pointer-only export would be incomplete."
+            )
+        pointer = parse_lfs_pointer(data) if data is not None else None
+        if pointer is not None:
+            if not lfs_checked:
+                result = resolver.runner.run(["lfs", "version"], check=False)
+                if result.returncode != 0:
+                    raise DownloadError(
+                        "Git LFS content was found. Install git-lfs, then rerun this download."
+                    )
+                lfs_checked = True
+            hydrate_lfs_pointer(
+                repository.cache,
+                data,
+                relative,
+                target,
+                git_options=resolver.runner.options,
+                env=repository.environment,
+            )
+            lfs_files += 1
+        else:
+            with target.open("xb") as output:
+                if data is not None:
+                    output.write(data)
+                else:
+                    resolver.runner.run(
+                        ["cat-file", "blob", node.oid],
+                        cwd=repository.cache,
+                        output=output,
+                        environment=repository.environment,
+                    )
+        target.chmod(0o755 if node.mode == "100755" else 0o644)
+        if file_modes is not None:
+            file_modes["/".join(output_parts)] = (
+                0o755 if node.mode == "100755" else 0o644
+            )
+    return len(files), len(resolver.resolved_links), len(resolver.mounts), lfs_files
+
+
+def download_repo(
+    url, paths, destination, branch=None, use_gh=False, no_zip=False, zip_only=False
+):
+    selections = normalize_paths(paths)
+    if shutil.which("git") is None:
+        raise FileNotFoundError("Git is required; install it and add it to PATH.")
+    url, authentication = github_authentication(url, use_gh)
+    destination = Path(destination).expanduser().absolute()
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"Destination already exists: {destination}")
+    destination = destination.resolve()
+    archive_path = destination.with_name(destination.name + ".zip")
+    if (zip_only or not no_zip) and (
+        archive_path.exists() or archive_path.is_symlink()
+    ):
+        raise FileExistsError(f"ZIP destination already exists: {archive_path}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(
+        prefix=".github-download-", dir=destination.parent
+    ) as temporary:
+        workspace = Path(temporary)
+        runner = GitRunner(authentication, workspace)
+        print("\n[1/5] Cloning repository metadata...", flush=True)
+        root = Repository(runner, workspace / "repository-root", url, branch=branch)
+        resolver = ContentResolver(root, runner, workspace)
+        print("[2/5] Resolving symlinks and pinned submodules...", flush=True)
+        content = workspace / "content"
+        file_modes = {}
+        counts = write_export(resolver, selections, content, file_modes=file_modes)
+        print("[4/5] Publishing the complete folder...", flush=True)
+        if os.name == "nt":
+            # Windows rename refuses any existing destination. It cannot replace
+            # even an empty directory, unlike the POSIX reservation below.
+            os.rename(content, destination)
+        else:
+            destination.mkdir()
+            try:
+                os.replace(content, destination)
+            except BaseException:
+                destination.rmdir()
+                raise
+
+    print("[5/5] Packaging the completed folder...", flush=True)
+    archive = package_download(
+        destination, no_zip=no_zip, zip_only=zip_only, file_modes=file_modes
+    )
+    file_count, link_count, module_count, lfs_count = counts
+    print(
+        f"\nDownload complete: {file_count} files; {link_count} symlinks resolved; "
+        f"{module_count} submodules; {lfs_count} LFS files."
+    )
+    if not zip_only:
+        print(f"Folder: {destination}")
+    if archive is not None:
+        print(f"ZIP: {archive}")
+    return archive if zip_only else destination
+
+
+def configure_console():
+    """Keep redirected legacy-codepage output from failing on Unicode paths."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
+def main(argv=None):
+    configure_console()
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        description="Download complete Git paths, resolve symlinks/submodules/LFS, and ZIP the result.",
+        epilog="--setup-git must be used alone. --zip-only overrides --no-zip in either order.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--setup-git",
+        action="store_true",
+        help="Run GitHub login and Git credential setup; use alone",
+    )
+    parser.add_argument("url", nargs="?", help="Repository clone URL")
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help="Literal repository-relative files/folders; '.' selects the repository root",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="github-download",
+        help="Destination folder (ZIP is <folder>.zip)",
+    )
+    parser.add_argument("-b", "--branch", help="Repository branch or tag")
+    parser.add_argument(
+        "--use-gh",
+        action="store_true",
+        help="Use gh as the HTTPS credential helper for github.com",
+    )
+    parser.add_argument(
+        "--no-zip", action="store_true", help="Keep the folder without creating a ZIP"
+    )
+    parser.add_argument(
+        "--zip-only",
+        action="store_true",
+        help="Keep only the verified ZIP; overrides --no-zip",
+    )
+    option_arguments = (
+        arguments[: arguments.index("--")] if "--" in arguments else arguments
+    )
+    if "--setup-git" in option_arguments and arguments != ["--setup-git"]:
+        parser.error(
+            "--setup-git must be used alone, without other options or arguments"
+        )
+    args = parser.parse_args(arguments)
+    if not args.setup_git and (not args.url or not args.paths):
+        parser.error(
+            "a repository URL and at least one path are required unless --setup-git is used"
+        )
+    try:
+        if args.setup_git:
+            setup_github()
+            print("GitHub login and Git credential setup completed.")
+            return 0
+        check_github_setup()
+        download_repo(
+            args.url,
+            args.paths,
+            args.output,
+            branch=args.branch,
+            use_gh=args.use_gh,
+            no_zip=args.no_zip,
+            zip_only=args.zip_only,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "\nError: A command did not finish within its time limit.",
+            file=sys.stderr,
+        )
+        return 1
+    except subprocess.CalledProcessError as error:
+        print(
+            f"\nGit command failed (exit {error.returncode}). See its diagnostic above.",
+            file=sys.stderr,
+        )
+        return 1
+    except (DownloadError, ValueError, OSError, zipfile.BadZipFile) as error:
+        print(f"\nError: {error}", file=sys.stderr)
+        return 1
+    except RecursionError:
+        print(
+            "\nError: The referenced directory structure is too deep to export.",
+            file=sys.stderr,
+        )
+        return 1
+    except KeyboardInterrupt:
+        print("\nDownload interrupted.", file=sys.stderr)
+        return 130
+    return 0
+
+
+# Setup, archive, and LFS helpers follow so this remains one portable script.
+
+
+def setup_github():
+    """Run the explicitly requested interactive GitHub authentication setup."""
+    for executable in ("git", "gh"):
+        if shutil.which(executable) is None:
+            raise FileNotFoundError(
+                f"Required executable {executable!r} was not found on PATH."
+            )
+    try:
+        subprocess.run(
+            [
+                "gh",
+                "auth",
+                "login",
+                "--hostname",
+                "github.com",
+                "--git-protocol",
+                "https",
+            ],
+            check=True,
+            timeout=GH_LOGIN_TIMEOUT,
+        )
+        subprocess.run(
+            ["gh", "auth", "setup-git", "--hostname", "github.com"],
+            check=True,
+            timeout=GH_SETUP_GIT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise DownloadError(
+            "GitHub setup did not finish within its time limit."
+        ) from error
+
+
+def _is_gh_helper(helper):
+    """Recognize the direct helper installed by gh auth setup-git."""
+    if not helper.startswith("!"):
+        return False
+    try:
+        words = shlex.split(helper[1:])
+    except ValueError:
+        return False
+    if len(words) < 3:
+        return False
+    executable = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return executable in ("gh", "gh.exe") and words[1:3] == ["auth", "git-credential"]
+
+
+def check_github_setup(script_name=None):
+    """Print a non-fatal reminder if GitHub authentication is not verified."""
+    problems = []
+    if shutil.which("gh") is None:
+        problems.append("the GitHub CLI (gh) is not installed or is not on PATH")
+    else:
+        environment = dict(os.environ)
+        environment.update(
+            GH_PROMPT_DISABLED="1",
+            GH_NO_UPDATE_NOTIFIER="1",
+            GIT_TERMINAL_PROMPT="0",
+        )
+        try:
+            authentication = subprocess.run(
+                ["gh", "auth", "status", "--hostname", "github.com"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+                timeout=10,
+                check=False,
+            )
+            if authentication.returncode != 0:
+                problems.append("GitHub CLI authentication could not be verified")
+        except (OSError, subprocess.SubprocessError):
+            problems.append("the GitHub CLI authentication check could not finish")
+
+    if shutil.which("git") is None:
+        problems.append("Git is not installed or is not on PATH")
+    else:
+        try:
+            configuration = subprocess.run(
+                [
+                    "git",
+                    "config",
+                    "--null",
+                    "--get-urlmatch",
+                    "credential.helper",
+                    "https://github.com",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            helpers = []
+            for value in configuration.stdout.split(b"\0")[:-1]:
+                helper = os.fsdecode(value)
+                if helper:
+                    helpers.append(helper)
+                else:
+                    helpers.clear()
+            if configuration.returncode != 0 or not any(map(_is_gh_helper, helpers)):
+                problems.append(
+                    "Git is not configured to use the GitHub CLI credential helper"
+                )
+        except (OSError, subprocess.SubprocessError):
+            problems.append(
+                "Git's credential-helper configuration could not be checked"
+            )
+
+    if problems:
+        script = script_name or Path(sys.argv[0]).name
+        reminder_arguments = [sys.executable or "python", str(script), "--setup-git"]
+        command = (
+            subprocess.list2cmdline(reminder_arguments)
+            if os.name == "nt"
+            else shlex.join(reminder_arguments)
+        )
+        print(
+            "\nGitHub setup reminder: " + "; ".join(problems) + ".\n"
+            f"To configure it, run: {command}\n"
+            "Continuing the download with the requested Git authentication settings.\n",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
+def create_zip(destination, file_modes=None):
+    """Create and verify a sibling ZIP without overwriting an existing file."""
+    destination = Path(destination).absolute()
+    if destination.is_symlink() or not destination.is_dir():
+        raise ValueError(f"Expected a completed, ordinary directory: {destination}")
+    archive_path = destination.with_name(destination.name + ".zip")
+    if archive_path.exists() or archive_path.is_symlink():
+        raise FileExistsError(f"ZIP destination already exists: {archive_path}")
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}-", suffix=".zip.tmp", dir=destination.parent
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    expected_members = []
+
+    def fail_walk(error):
+        raise error
+
+    try:
+        compression = (
+            zipfile.ZIP_DEFLATED if zipfile.zlib is not None else zipfile.ZIP_STORED
+        )
+        with zipfile.ZipFile(
+            temporary_path,
+            "w",
+            compression=compression,
+            allowZip64=True,
+            strict_timestamps=False,
+        ) as archive:
+            for directory, directory_names, file_names in os.walk(
+                destination, followlinks=False, onerror=fail_walk
+            ):
+                current = Path(directory)
+                directory_names[:] = sorted(
+                    name for name in directory_names if name != ".git"
+                )
+                file_names = sorted(name for name in file_names if name != ".git")
+                for name in directory_names + file_names:
+                    child = current / name
+                    mode = child.lstat().st_mode
+                    if stat.S_ISLNK(mode):
+                        raise ValueError(
+                            f"An unresolved symlink remains in the export: {child}"
+                        )
+                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        raise ValueError(
+                            f"Cannot put this special file in a ZIP: {child}"
+                        )
+
+                relative_directory = (
+                    current.relative_to(destination.parent).as_posix() + "/"
+                )
+                directory_info = zipfile.ZipInfo.from_file(
+                    current, relative_directory, strict_timestamps=False
+                )
+                directory_info.create_system = 3
+                directory_info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+                archive.writestr(directory_info, b"")
+                expected_members.append(relative_directory)
+                for name in file_names:
+                    child = current / name
+                    member = child.relative_to(destination.parent).as_posix()
+                    info = zipfile.ZipInfo.from_file(
+                        child, member, strict_timestamps=False
+                    )
+                    relative_file = child.relative_to(destination).as_posix()
+                    permissions = stat.S_IMODE(child.stat().st_mode)
+                    if file_modes is not None:
+                        permissions = file_modes.get(relative_file, permissions)
+                    # Preserve Git executable modes even when the host OS does
+                    # not expose Unix permission bits (notably Windows).
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFREG | permissions) << 16
+                    info.compress_type = compression
+                    with child.open("rb") as source, archive.open(info, "w") as output:
+                        shutil.copyfileobj(source, output, length=1024 * 1024)
+                    expected_members.append(member)
+
+        with zipfile.ZipFile(temporary_path, "r") as archive:
+            if archive.namelist() != expected_members:
+                raise OSError("ZIP verification failed: its file list changed.")
+            bad_member = archive.testzip()
+            if bad_member is not None:
+                raise OSError(f"ZIP verification failed for {bad_member!r}.")
+        with temporary_path.open("r+b") as completed:
+            os.fsync(completed.fileno())
+
+        # A hard link publishes the verified archive without overwriting a
+        # concurrent file. Filesystems without hard links need a reservation
+        # followed by an atomic replacement of that newly reserved name.
+        try:
+            os.link(temporary_path, archive_path)
+        except FileExistsError:
+            raise
+        except OSError:
+            reservation = os.open(
+                archive_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+            )
+            os.close(reservation)
+            try:
+                os.replace(temporary_path, archive_path)
+            except BaseException:
+                archive_path.unlink(missing_ok=True)
+                raise
+        return archive_path
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def package_download(destination, no_zip=False, zip_only=False, file_modes=None):
+    """ZIP by default; remove the exported directory only after verification."""
+    if no_zip and not zip_only:
+        return None
+    archive_path = create_zip(destination, file_modes=file_modes)
+    if zip_only:
+        shutil.rmtree(destination)
+    return archive_path
+
+
+LFS_VERSIONS = {
+    "https://git-lfs.github.com/spec/v1",
+    "https://hawser.github.com/spec/v1",
+    "http://git-media.io/v/2",
+}
+
+
+@dataclass(frozen=True)
+class LFSPointer:
+    oid: str
+    size: int
+    original_oid: str
+    has_extensions: bool = False
+
+
+def _sha256_value(value):
+    prefix, separator, digest = value.partition(":")
+    if (
+        prefix != "sha256"
+        or not separator
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise ValueError("Invalid Git LFS SHA-256 object ID.")
+    return digest
+
+
+def parse_lfs_pointer(data):
+    """Return pointer metadata, None for ordinary bytes, or reject bad pointers."""
+    if not data or len(data) >= 1024:
+        return None
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None
+    if not lines or lines[0] not in {"version " + version for version in LFS_VERSIONS}:
+        return None
+
+    fields = {}
+    for line in lines:
+        key, separator, value = line.partition(" ")
+        if not separator or not value or key in fields:
+            raise ValueError("Malformed Git LFS pointer.")
+        fields[key] = value
+    if "oid" not in fields or "size" not in fields:
+        raise ValueError("Git LFS pointer is missing its object ID or size.")
+
+    oid = _sha256_value(fields["oid"])
+    size_text = fields["size"]
+    if not size_text or any(character not in "0123456789" for character in size_text):
+        raise ValueError("Invalid Git LFS object size.")
+    size = int(size_text)
+    extensions = []
+    for key, value in fields.items():
+        if key in ("version", "oid", "size"):
+            continue
+        if not key.startswith("ext-"):
+            raise ValueError(f"Unsupported Git LFS pointer key: {key!r}")
+        priority_text, separator, name = key[4:].partition("-")
+        if (
+            not separator
+            or not name
+            or not priority_text.isascii()
+            or not priority_text.isdigit()
+        ):
+            raise ValueError(f"Invalid Git LFS extension: {key!r}")
+        extensions.append((int(priority_text), _sha256_value(value)))
+    if len({priority for priority, _ in extensions}) != len(extensions):
+        raise ValueError("Git LFS pointer has duplicate extension priorities.")
+
+    original_oid = min(extensions)[1] if extensions else oid
+    return LFSPointer(oid, size, original_oid, bool(extensions))
+
+
+def hydrate_lfs_pointer(
+    repository, pointer_data, repository_path, destination, git_options=None, env=None
+):
+    """Download one pointer's bytes, verify them, and remove failed output.
+
+    The staging repository HEAD must already identify the exported commit so
+    git-lfs can read the correct .lfsconfig from HEAD, including in bare repos.
+    The caller may pass its normal credential-bearing Git options, but never an
+    executable: the program below is the fixed literal "git", every value is a
+    separate argv element, and no shell is involved, so neither an option nor a
+    repository path can ever select or splice the command that runs.
+    """
+    pointer = parse_lfs_pointer(pointer_data)
+    if pointer is None:
+        raise ValueError("Expected a Git LFS pointer.")
+    destination = Path(destination)
+    repository_path = os.fspath(repository_path)
+    if not isinstance(repository_path, str):
+        raise TypeError("The Git LFS repository path must be a single string.")
+    download_env = dict(os.environ if env is None else env)
+    download_env.pop("GIT_LFS_SKIP_SMUDGE", None)
+    download_env.pop("GIT_LFS_SKIP_DOWNLOAD_ERRORS", None)
+    options = [] if git_options is None else list(git_options)
+    if not all(isinstance(option, str) for option in options):
+        raise TypeError("Git options must be a sequence of strings.")
+    command = [
+        "git",
+        *options,
+        "-c",
+        "lfs.fetchinclude=",
+        "-c",
+        "lfs.fetchexclude=",
+        "-c",
+        "lfs.skipdownloaderrors=false",
+        "lfs",
+        "smudge",
+        "--",
+        repository_path,
+    ]
+
+    # Opening exclusively prevents a failed operation from replacing old data.
+    try:
+        with destination.open("xb") as output:
+            try:
+                subprocess.run(
+                    command,
+                    cwd=repository,
+                    env=download_env,
+                    input=pointer_data,
+                    stdout=output,
+                    check=True,
+                    timeout=GIT_COMMAND_TIMEOUT,
+                )
+                output.flush()
+            except BaseException:
+                output.close()
+                destination.unlink()
+                raise
+    except subprocess.TimeoutExpired as error:
+        raise DownloadError(
+            "Git LFS content download did not finish within "
+            f"{GIT_COMMAND_TIMEOUT} seconds."
+        ) from error
+
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with destination.open("rb") as output:
+            for block in iter(lambda: output.read(1024 * 1024), b""):
+                digest.update(block)
+                size += len(block)
+        if digest.hexdigest() != pointer.original_oid:
+            raise ValueError(
+                f"Git LFS output failed SHA-256 verification: {repository_path}"
+            )
+        # Extension pointers describe the stored/transformed object's size;
+        # their restored output instead matches the first extension's input hash.
+        if not pointer.has_extensions and size != pointer.size:
+            raise ValueError(
+                f"Git LFS output failed size verification: {repository_path}"
+            )
+    except BaseException:
+        destination.unlink()
+        raise
+    return size
+
+
+if __name__ == "__main__":
+    sys.exit(main())

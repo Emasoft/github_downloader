@@ -1,0 +1,70 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # The gate needs the first-parent root.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - name: Check lockfile
+        run: uv lock --check
+      - name: Sync with managed Python from .python-version
+        run: uv sync --locked --managed-python
+      - name: Verify the exact CPython pin
+        run: >-
+          uv run --locked python -c "from pathlib import Path; import platform, sys;
+          expected = ('CPython', Path('.python-version').read_text(encoding='ascii').strip());
+          actual = (platform.python_implementation(), platform.python_version());
+          print(*actual); sys.exit(0 if actual == expected else f'Expected {expected}, got {actual}')"
+      - name: Check pathlib policy at HEAD
+        run: uv run --locked --offline python scripts/pathlib_gate.py --commit HEAD
+      - name: Ruff lint
+        run: uv run --locked ruff check github_download.py
+      - name: Ruff format check
+        run: uv run --locked ruff format --check github_download.py
+      - name: CLI help smoke check
+        run: uv run --locked python github_download.py --help
+      - name: Portable offline unit tests
+        shell: bash
+        run: |
+          uv run --locked --offline python -c '
+          import sys
+          import unittest
+
+          names = sys.argv[1:]
+          if not names:
+              sys.exit("No unittest suites selected")
+
+          failed = False
+          for name in names:
+              suite = unittest.defaultTestLoader.loadTestsFromName(name)
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              # Check each suite so a populated suite cannot mask an empty one.
+              if result.testsRun == 0 or result.skipped:
+                  print(f"{name}: expected at least one test and no skips; "
+                        f"ran {result.testsRun}, skipped {len(result.skipped)}", file=sys.stderr)
+                  failed = True
+              if not result.wasSuccessful():
+                  failed = True
+          sys.exit(failed)
+          ' \
+            test_platform_compatibility.PlatformCompatibilityTests \
+            test_setup_archive_parts.SetupTests \
+            test_setup_archive_parts.CommandLineTests \
+            tests.test_secret_gate

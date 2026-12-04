@@ -1,0 +1,15 @@
+[project]
+name = "github-downloader"
+version = "0.1.0"
+description = "Export selected Git repository paths and optionally package them as a ZIP."
+requires-python = ">=3.13,<3.14"
+license = "MIT"
+
+[dependency-groups]
+dev = ["ruff"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py313"

@@ -1,0 +1,14 @@
+{
+  "github_download.py": [
+    {
+      "rule": "PTH104",
+      "expression": "os.rename",
+      "count": 1
+    },
+    {
+      "rule": "PTH105",
+      "expression": "os.replace",
+      "count": 2
+    }
+  ]
+}
