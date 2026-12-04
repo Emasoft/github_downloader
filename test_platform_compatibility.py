@@ -197,13 +197,23 @@ class OutputNameLimitTests(unittest.TestCase):
 class InvisibleNameTests(unittest.TestCase):
     """Names that exist on disk but cannot survive a copy to another host."""
 
-    def test_trailing_space_and_period_are_rejected_leading_space_is_kept(self):
-        # Git stores "trail " beside "trail" as two distinct entries, so the
-        # export would hold two files that collapse into one on Windows.
+    def test_trailing_space_is_kept_on_posix_and_refused_on_windows(self):
+        # Owner decision 2026-12-04: a POSIX export keeps a name that works
+        # here and warns instead, because refusing it rejects real history;
+        # Windows stores a different name, so there it fails before the write.
         for name in ("trail ", "trail.", "ends with space. "):
-            with self.subTest(name=name), self.assertRaises(subject.DownloadError):
+            with self.subTest(name=name):
                 subject.validate_output_component(name, windows=False)
+                with self.assertRaises(subject.DownloadError):
+                    subject.validate_output_component(name, windows=True)
+        subject.validate_output_component(" leading", windows=True)
         subject.validate_output_component(" leading", windows=False)
+
+    def test_nonportable_names_are_collected_for_the_summary(self):
+        files = [(object(), ("spaced .txt ",)), (object(), ("ok", "fine.txt"))]
+        found = subject.nonportable_names({(), ("sub",)}, files)
+        self.assertEqual(found, {"spaced .txt ": "trailing space or period"})
+        self.assertEqual(subject.nonportable_names({(), ("ok",)}, []), {})
 
     def test_invisible_formatting_characters_are_rejected(self):
         # Built from code points, never written literally: an invisible
@@ -247,25 +257,129 @@ class LineEndingTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(subject.detect_line_endings(payload), expected)
 
-    def test_export_writes_the_stored_bytes_unchanged(self):
-        # The write path is the one verified below: it opens the target in
-        # binary mode and copies blob bytes, so no terminator can be
-        # rewritten. Proving that with real bytes, one style at a time, beats
-        # asserting a detector result the writer never consults.
+    def test_real_export_preserves_bytes_and_records_the_style(self):
+        # Drives write_export itself, not a bare open(): a decode step added
+        # to the exporter would rewrite CRLF here and this test would catch
+        # it, which a self-written file could never show.
+        payloads = {
+            "lf.txt": b"a\nb\n",
+            "crlf.txt": b"a\r\nb\r\n",
+            "cr.txt": b"a\rb\r",
+            "mixed.txt": b"a\r\nb\n",
+            "binary.bin": b"\x00\x01\x02\xff",
+        }
+
+        class FakeRepository:
+            filters = {name: "unspecified" for name in payloads}  # noqa: RUF012
+
+            def prepare_files(self, nodes):
+                return None
+
+            def read(self, arguments, **kwargs):
+                return str(len(payloads[arguments[-1]])).encode()
+
+            def blob(self, oid):
+                return payloads[oid]
+
+        class FakeNode:
+            def __init__(self, name):
+                self.oid = name
+                self.local_parts = (name,)
+                self.mode = "100644"
+                self.repository = FakeRepository()
+
+        class FakeResolver:
+            resolved_links = ()
+            mounts = ()
+            runner = mock.MagicMock()
+            plan_called = False
+
+            def plan(self, selections, checks=True):
+                self.plan_called = True
+                directories = {(), ("sub",)}
+                return directories, [(FakeNode(name), (name,)) for name in payloads]
+
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
-            target = Path(temporary) / "ended.bin"
-            for payload, expected in (
-                (b"a\nb\n", "lf"),
-                (b"a\r\nb\r\n", "crlf"),
-                (b"a\rb\r", "cr"),
-                (b"a\r\nb\n", "mixed"),
+            # write_export creates the destination root and every planned
+            # directory itself, so nothing may exist beforehand.
+            destination = Path(temporary) / "export"
+            line_endings = {}
+            subject.write_export(
+                FakeResolver(), [()], destination, line_endings=line_endings
+            )
+            for name, payload in payloads.items():
+                with self.subTest(name=name):
+                    self.assertEqual((destination / name).read_bytes(), payload)
+            self.assertEqual(
+                line_endings,
+                {
+                    "lf.txt": "lf",
+                    "crlf.txt": "crlf",
+                    "cr.txt": "cr",
+                    "mixed.txt": "mixed",
+                },
+            )
+            self.assertNotIn("binary.bin", line_endings)
+
+    def test_no_checks_skips_every_validation_layer(self):
+        # --no-checks is an escape hatch, so prove each layer it disables is
+        # actually gated rather than merely documented as gated.
+        payloads = {"bad name .": b"x\n", "trail ": b"y\n"}
+
+        class FakeRepository:
+            def __init__(self):
+                self.filters = {name: "unspecified" for name in payloads}
+
+            def prepare_files(self, nodes):
+                return None
+
+            def read(self, arguments, **kwargs):
+                return str(len(payloads[arguments[-1]])).encode()
+
+            def blob(self, oid):
+                return payloads[oid]
+
+        class FakeNode:
+            def __init__(self, name):
+                self.oid = name
+                self.local_parts = (name,)
+                self.mode = "100644"
+                self.repository = FakeRepository()
+
+        class FakeResolver:
+            resolved_links = ()
+            mounts = ()
+            runner = mock.MagicMock()
+
+            def plan(self, selections, checks=True):
+                names = [("bad name .",), ("trail ",)]
+                if checks:
+                    # Mirrors the real resolver: the component check runs
+                    # before anything is created, so a refused name leaves
+                    # no directory behind.
+                    for name in names:
+                        subject.validate_output_component(name[0])
+                return {()}, [(FakeNode(name[0]), name) for name in names]
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
+            destination = Path(temporary) / "export"
+            # With checks on, a name rule must stop the export before mkdir.
+            with (
+                mock.patch.object(
+                    subject,
+                    "validate_output_component",
+                    side_effect=subject.DownloadError,
+                ),
+                self.assertRaises(subject.DownloadError),
             ):
-                with self.subTest(payload=payload):
-                    with target.open("wb") as output:
-                        output.write(payload)
-                    stored = target.read_bytes()
-                    self.assertEqual(stored, payload)
-                    self.assertEqual(subject.detect_line_endings(stored), expected)
+                subject.write_export(FakeResolver(), [()], destination)
+            self.assertFalse(destination.exists())
+            # With checks off the same run writes every file.
+            subject.write_export(FakeResolver(), [()], destination, checks=False)
+            self.assertEqual(
+                sorted(p.name for p in destination.iterdir()),
+                sorted(payloads),
+            )
 
 
 if __name__ == "__main__":

@@ -14,13 +14,14 @@ import ntpath
 import os
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
 import zipfile
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
@@ -94,10 +95,11 @@ def validate_output_component(name, windows=None):
     # every tool that opens the file; tab is legal on every hosted OS.
     if any(ord(character) < 32 and character != "\t" for character in name):
         raise DownloadError(f"Filename contains a control character: {name!r}")
-    # A trailing space or period is legal on APFS and ext4 but Windows strips
-    # them, so the file would arrive under a different name there. Refusing it
-    # keeps one export correct on every host instead of silently renamed.
-    if name.endswith((" ", ".")):
+    # A trailing space or period is legal on APFS and ext4, so a POSIX export
+    # keeps it and reports the name instead -- refusing it would reject real
+    # history that works fine here. Windows strips the character and would
+    # store a different name, so there it is refused before the write.
+    if name.endswith((" ", ".")) and windows:
         raise DownloadError(
             f"Filename ends with a space or a period, which Windows cannot "
             f"represent: {name!r}"
@@ -177,6 +179,30 @@ def check_name_collisions(directories, files):
                     )
 
 
+def nonportable_names(directories, files):
+    """Return the exported paths whose names a Windows copy cannot hold.
+
+    These are legal on APFS and ext4, so the export keeps them; Windows
+    would store a different name and silently overwrite a sibling. Reading
+    the finished plan keeps this beside check_name_collisions and out of the
+    write loop, where a directory and a file are handled separately.
+    """
+    found = {}
+    for parts in list(directories) + [path for _, path in files]:
+        if not parts:
+            continue
+        for part in parts:
+            reason = None
+            if part.endswith((" ", ".")):
+                reason = "trailing space or period"
+            elif any(unicodedata.category(character) == "Cf" for character in part):
+                reason = "invisible formatting character"
+            if reason is not None:
+                found["/".join(parts)] = reason
+                break
+    return found
+
+
 def normalize_paths(paths):
     """Normalize literal user selections and remove redundant descendants."""
     normalized = []
@@ -231,6 +257,35 @@ def github_authentication(url, use_gh):
         "-c",
         f"{helper_scope}!{GH_CREDENTIAL_HELPER}",
     ]
+
+
+WORKSPACE_PREFIX = ".github-download-"
+
+
+def install_interrupt_handlers():
+    """Turn SIGTERM and SIGHUP into KeyboardInterrupt.
+
+    Without this, only Ctrl-C unwinds the ``with`` block that owns the
+    temporary workspace: a SIGTERM (a closed terminal, a killed job, a
+    shutdown) ends the process outright and leaves a half-written
+    ``.github-download-*`` directory beside the destination. Converting the
+    signal to the exception the code already handles gives the same cleanup
+    and the same exit code as Ctrl-C. SIGKILL cannot be caught, which is why
+    stale workspaces are also swept at start.
+    """
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        handler = getattr(signal, name, None)
+        if handler is not None:
+            try:
+                signal.signal(handler, interrupt)
+            except (ValueError, OSError):
+                # Not the main thread, or the platform refuses the signal.
+                # Cleanup still happens for every ordinary exit path.
+                pass
 
 
 class GitRunner:
@@ -608,7 +663,7 @@ class ContentResolver:
             remaining.extendleft(reversed(target.split("/")))
         return stack[-1]
 
-    def plan(self, selections):
+    def plan(self, selections, checks=True):
         directories = {()}
         files = []
 
@@ -617,8 +672,9 @@ class ContentResolver:
                 directories.add(path[:length])
 
         def visit(node, output_parts, active_directories):
-            for part in output_parts:
-                validate_output_component(part)
+            if checks:
+                for part in output_parts:
+                    validate_output_component(part)
             parents(output_parts)
             if node.kind == "tree":
                 if node.global_parts in active_directories:
@@ -643,12 +699,20 @@ class ContentResolver:
 
         for parts in selections:
             visit(self.resolve(parts), parts, set())
-        check_name_collisions(directories, files)
+        if checks:
+            check_name_collisions(directories, files)
         return directories, files
 
 
-def write_export(resolver, selections, destination, file_modes=None):
-    directories, files = resolver.plan(selections)
+def write_export(
+    resolver,
+    selections,
+    destination,
+    file_modes=None,
+    line_endings=None,
+    checks=True,
+):
+    directories, files = resolver.plan(selections, checks=checks)
     by_repository = defaultdict(list)
     for node, _ in files:
         by_repository[node.repository].append(node)
@@ -726,6 +790,15 @@ def write_export(resolver, selections, destination, file_modes=None):
             file_modes["/".join(output_parts)] = (
                 0o755 if node.mode == "100755" else 0o644
             )
+        if line_endings is not None and data is not None and pointer is None:
+            # Classified from the same bytes just written, so a reported
+            # style describes this file and not a re-read that could differ.
+            # Only ordinary blobs qualify: an LFS payload never enters memory
+            # here, and reading it back just to classify it would cost the
+            # whole file for a report nobody asked for.
+            ending = detect_line_endings(data)
+            if ending is not None:
+                line_endings["/".join(output_parts)] = ending
     return len(files), len(resolver.resolved_links), len(resolver.mounts), lfs_files
 
 
@@ -779,15 +852,57 @@ def check_destination_name_limits(destination):
             )
 
 
+def sweep_stale_workspaces(parent):
+    """Remove workspace directories a killed run left behind.
+
+    A workspace name carries the creating process id. A directory is removed
+    only when that process is gone, because two runs may legitimately share a
+    parent: removing a live one would corrupt the run that owns it.
+    """
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(WORKSPACE_PREFIX) or not entry.is_dir():
+            continue
+        remainder = entry.name[len(WORKSPACE_PREFIX) :]
+        number, _, _ = remainder.partition("-")
+        if not number.isdigit():
+            continue
+        pid = int(number)
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError):
+            # The process exists and belongs to someone else.
+            continue
+        else:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+
+
 def download_repo(
-    url, paths, destination, branch=None, use_gh=False, no_zip=False, zip_only=False
+    url,
+    paths,
+    destination,
+    branch=None,
+    use_gh=False,
+    no_zip=False,
+    zip_only=False,
+    checks=True,
 ):
+    install_interrupt_handlers()
     selections = normalize_paths(paths)
     if shutil.which("git") is None:
         raise FileNotFoundError("Git is required; install it and add it to PATH.")
     url, authentication = github_authentication(url, use_gh)
     destination = Path(destination).expanduser().absolute()
-    check_destination_name_limits(destination)
+    if checks:
+        check_destination_name_limits(destination)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
     destination = destination.resolve()
@@ -798,8 +913,9 @@ def download_repo(
         raise FileExistsError(f"ZIP destination already exists: {archive_path}")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
+    sweep_stale_workspaces(destination.parent)
     with tempfile.TemporaryDirectory(
-        prefix=".github-download-", dir=destination.parent
+        prefix=f"{WORKSPACE_PREFIX}{os.getpid()}-", dir=destination.parent
     ) as temporary:
         workspace = Path(temporary)
         runner = GitRunner(authentication, workspace)
@@ -809,19 +925,41 @@ def download_repo(
         print("[2/5] Resolving symlinks and pinned submodules...", flush=True)
         content = workspace / "content"
         file_modes = {}
-        counts = write_export(resolver, selections, content, file_modes=file_modes)
+        line_endings = {}
+        # Collected from the same plan write_export is about to consume, so
+        # the summary names exactly the paths this run exports.
+        directories, planned = resolver.plan(selections, checks=checks)
+        nonportable = nonportable_names(directories, planned)
+        counts = write_export(
+            resolver,
+            selections,
+            content,
+            file_modes=file_modes,
+            line_endings=line_endings,
+            checks=checks,
+        )
         print("[4/5] Publishing the complete folder...", flush=True)
         if os.name == "nt":
             # Windows rename refuses any existing destination. It cannot replace
             # even an empty directory, unlike the POSIX reservation below.
             os.rename(content, destination)
         else:
+            # The reservation exists only for the instant between mkdir and
+            # the rename. A SIGTERM in that gap leaves an empty directory that
+            # makes the next run report "already exists", so the handler is
+            # narrowed to this block: outside it, an interrupt must reach the
+            # outer cleanup instead of being swallowed here.
             destination.mkdir()
+            previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
                 os.replace(content, destination)
             except BaseException:
+                # The rename failed, so the reservation is still empty; drop
+                # it rather than leaving a directory the next run cannot use.
                 destination.rmdir()
                 raise
+            finally:
+                signal.signal(signal.SIGTERM, previous)
 
     print("[5/5] Packaging the completed folder...", flush=True)
     archive = package_download(
@@ -832,6 +970,30 @@ def download_repo(
         f"\nDownload complete: {file_count} files; {link_count} symlinks resolved; "
         f"{module_count} submodules; {lfs_count} LFS files."
     )
+    # Reported, never rewritten. A mixed or CRLF file is legal content, but an
+    # editor that "normalizes" it on save produces a diff nobody made, so
+    # naming the files is the whole intervention. Capped, because a repository
+    # of Windows-authored text can hold thousands.
+    if line_endings:
+        by_style = Counter(line_endings.values())
+        summary = ", ".join(
+            f"{count} {style}" for style, count in sorted(by_style.items())
+        )
+        print(f"Line endings kept as stored: {summary}.")
+        notable = sorted(path for path, style in line_endings.items() if style != "lf")
+        for path in notable[:10]:
+            print(f"  {line_endings[path]}: {path}")
+        if len(notable) > 10:
+            print(f"  ... and {len(notable) - 10} more with non-LF endings.")
+    if nonportable:
+        # Kept, not refused: these names are valid here and refusing them
+        # would reject real history. The warning exists because a copy to
+        # Windows loses the file or, worse, lands it on a sibling's name.
+        print(f"\n{len(nonportable)} name(s) will not survive a copy to Windows:")
+        for path in sorted(nonportable)[:10]:
+            print(f"  {nonportable[path]}: {path}")
+        if len(nonportable) > 10:
+            print(f"  ... and {len(nonportable) - 10} more.")
     if not zip_only:
         print(f"Folder: {destination}")
     if archive is not None:
@@ -1005,6 +1167,16 @@ def main(argv=None):
             "Overrides --no-zip in either order"
         ),
     )
+    archive.add_argument(
+        "--no-checks",
+        action="store_true",
+        help=(
+            "Skip the portable-filename checks and the destination-name limit. "
+            "Use only when you know where the content is going: a name this "
+            "rejects may write here and still fail to copy to Windows, and a "
+            "collision then fails mid-write instead of up front"
+        ),
+    )
     setup = parser.add_argument_group(
         "GitHub setup", "Configure Git credentials once; not a download."
     )
@@ -1039,6 +1211,7 @@ def main(argv=None):
             use_gh=args.use_gh,
             no_zip=args.no_zip,
             zip_only=args.zip_only,
+            checks=not args.no_checks,
         )
     except subprocess.TimeoutExpired:
         print(

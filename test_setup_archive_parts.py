@@ -419,6 +419,7 @@ class CommandLineTests(unittest.TestCase):
             use_gh=False,
             no_zip=False,
             zip_only=False,
+            checks=True,
         )
         self.assertIn("--setup-git", output.getvalue())
         self.assertIn("Continuing the download", output.getvalue())
