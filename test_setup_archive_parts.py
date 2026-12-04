@@ -324,6 +324,13 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(subject.main(["--setup-git"]), 1)
             download.assert_not_called()
 
+    def test_program_version_matches_pyproject(self):
+        """The --version string must track project.version, which nothing else checks."""
+        text = (Path(__file__).resolve().parent / "pyproject.toml").read_text("utf-8")
+        declared = re.search(r'(?m)^version = "([^"]+)"$', text)
+        self.assertIsNotNone(declared, "pyproject.toml declares no project version")
+        self.assertEqual(subject.PROGRAM_VERSION, declared.group(1))
+
     def test_version_prints_version_and_exits_zero(self):
         output = io.StringIO()
         with (

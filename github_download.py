@@ -720,7 +720,6 @@ def main(argv=None):
     configure_console()
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
-        prog="github_download.py",
         usage=("%(prog)s [options] URL PATH [PATH ...]\n       %(prog)s --setup-git"),
         description=(
             "Copy the files and folders you name out of a Git repository into an\n"
