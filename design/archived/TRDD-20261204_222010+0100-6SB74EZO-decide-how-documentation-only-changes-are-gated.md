@@ -1,10 +1,10 @@
 ---
 trdd-id: 6SB74EZO
 title: Decide how documentation-only changes are gated
-column: backburner
-status: tasked
+column: complete
+status: archived
 created: 2026-12-04T22:20:10+0100
-updated: 2026-12-04T22:21:23+0100
+updated: 2026-12-04T22:45:47+0100
 current-owner: main-agent@github-downloader
 created-by: main-agent@github-downloader
 task-type: infra
@@ -22,6 +22,8 @@ approval-datetime: 2026-12-04T22:20:10+0100
 ## Approval log
 
 - 2026-12-04T22:20:10+0100 — MANDATE issued by main-agent@github-downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+2026-12-04T23:05:00+0100 — OWNER decision recorded (implement all --help improvements; approve everything): no dedicated documentation gate is added. The README.md and README_github_download.md copies of the option and default-branch text stay hand-maintained and unpinned; only the --help output is pinned by test_setup_archive_parts.CommandLineTests. This is accepted, not an oversight.
+- 2026-12-04T22:45:47+0100 — COMPLETE by user. Owner decided: no dedicated docs gate; README copies accepted as unpinned.
 
 ## Context
 
@@ -38,3 +40,8 @@ Inference: Markdown docs and TRDD cards are scanned for secrets only (by secret_
 Do documentation-only changes (Markdown docs, TRDD cards) need a dedicated gate beyond the secret scan, and who decides whether to add one and which checks it runs?
 
 Who decides: the repository owner, or the main agent with the owner's standing authority?
+
+## Acceptance checklist
+
+- [x] The owner's decision on a documentation-only gate is recorded in the Approval log.
+- [x] The unpinned README copies of option text are recorded as accepted.
