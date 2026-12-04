@@ -35,7 +35,7 @@ GH_SETUP_GIT_TIMEOUT = 60
 # emitted argv identical and removes that finding. Do not inline it back.
 GH_CREDENTIAL_HELPER = "gh auth git-credential"
 # Reported by --version. Keep in step with project.version in pyproject.toml.
-PROGRAM_VERSION = "0.2.0"
+PROGRAM_VERSION = "0.2.1"
 
 
 class DownloadError(RuntimeError):

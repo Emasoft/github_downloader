@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.1 — 2026-12-04
+
+### Fixes
+
+- `uv.lock` records `0.2.0`; `uv lock --check` in CI failed on v0.2.0 because
+  `pyproject.toml` had been bumped without regenerating the lock. All three CI
+  jobs stopped at that step.
+
+### Documentation
+
+- New `Install as a command` section in both READMEs: download the script from
+  a release tag, make it executable and put it on `PATH`, with the SHA-256, a
+  PowerShell variant, and upgrade and uninstall lines.
+
 ## v0.2.0 — 2026-12-04
 
 First release. `0.1.0` existed only as an unreleased baseline commit.

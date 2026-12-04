@@ -45,7 +45,7 @@ stays required, and `gh` / `git-lfs` stay optional as listed above.
 ```bash
 mkdir -p ~/.local/bin
 curl -fsSL -o ~/.local/bin/github_download \
-  https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+  https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.1/github_download.py
 chmod +x ~/.local/bin/github_download
 ```
 
@@ -67,7 +67,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 $Bin = "$HOME\.local\bin"
 New-Item -ItemType Directory -Force $Bin | Out-Null
 Invoke-WebRequest -UseBasicParsing -OutFile "$Bin\github_download.py" `
-  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.1/github_download.py
 [Environment]::SetEnvironmentVariable(
   "Path", "$([Environment]::GetEnvironmentVariable('Path','User'));$Bin", "User")
 ```
@@ -76,13 +76,13 @@ Open a new terminal, then call `python github_download.py …`. Naming the
 interpreter explicitly sidesteps `PATHEXT` and file-association settings that
 this project does not otherwise depend on.
 
-Both snippets fetch the `github_download.py` at the root of the `v0.2.0` tag
+Both snippets fetch the `github_download.py` at the root of the `v0.2.1` tag
 itself, not a release attachment.
 
-**Verify the bytes.** `v0.2.0`'s `github_download.py` is
+**Verify the bytes.** `v0.2.1`'s `github_download.py` is
 
 ```
-faeeea6d8ce4f1f878b1cd14b40fa359877ba4c2a17e3bbca4c82b3ac90179e1
+2097545c92fcafb3adecdf744965a9ff6d4b330fbdc302bada6941a7c8c0fd9f
 ```
 
 ```bash
