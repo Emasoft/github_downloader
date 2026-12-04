@@ -4,6 +4,7 @@
 import contextlib
 import io
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -322,6 +323,45 @@ class CommandLineTests(unittest.TestCase):
         ):
             self.assertEqual(subject.main(["--setup-git"]), 1)
             download.assert_not_called()
+
+    def test_version_prints_version_and_exits_zero(self):
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit) as result,
+        ):
+            subject.main(["--version"])
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("0.1.0", output.getvalue())
+
+    def test_help_lists_every_option_once_and_states_the_defaults(self):
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit) as result,
+        ):
+            subject.main(["--help"])
+        self.assertEqual(result.exception.code, 0)
+        text = output.getvalue()
+        for option in (
+            "--output",
+            "--branch",
+            "--no-zip",
+            "--zip-only",
+            "--use-gh",
+            "--setup-git",
+            "--version",
+        ):
+            definitions = re.findall(rf"(?m)^  (-\w, )?{re.escape(option)}\b", text)
+            self.assertEqual(len(definitions), 1, option)
+        self.assertIn("(default: github-download)", text)
+        # Compare with runs of whitespace collapsed: argparse re-wraps the
+        # option helps at the caller's terminal width.
+        self.assertIn("repository default branch when omitted", " ".join(text.split()))
+        self.assertIn("130", text)
+        # Raw description keeps the pre-wrapped epilog intact at any width;
+        # argparse's default formatter would re-wrap it mid-token.
+        self.assertIn("\n  130  interrupted with Ctrl-C.", text)
 
     def test_normal_mode_prints_advisory_and_continues(self):
         statuses = [

@@ -10,6 +10,7 @@ default. The script is standalone and uses only Python's standard library.
 - [Requirements](#requirements)
 - [Platform compatibility](#platform-compatibility)
 - [GitHub setup](#github-setup)
+- [Command-line options](#command-line-options)
 - [Download a folder](#download-a-folder)
 - [ZIP choices](#zip-choices)
 - [Additional examples](#additional-examples)
@@ -90,6 +91,31 @@ verified, it prints a reminder to run `--setup-git` and continues the requested
 download. The check is advisory: missing gh, timeouts, an unavailable API, or
 an equivalent custom authentication helper do not themselves block the
 download. This checks current state, not the historical execution of commands.
+
+## Command-line options
+
+```
+usage: github_download.py [options] URL PATH [PATH ...]
+       github_download.py --setup-git
+```
+
+| Argument or option | Effect |
+| --- | --- |
+| `URL` | Clone URL of the repository, HTTPS or SSH. |
+| `PATH ...` | One or more literal repository-relative files or folders. `.` selects the repository root. Required unless `--setup-git` is used. |
+| `-o`, `--output DIR` | Destination folder, which must not exist yet. Default `github-download`; the ZIP is `DIR.zip`. |
+| `-b`, `--branch REF` | Branch or tag to read. When omitted, the repository's default branch is used. |
+| `--use-gh` | Use `gh` as the HTTPS credential helper for `github.com` in this download. Needed only for a private repository when `gh` is your credential source. |
+| `--no-zip` | Keep the folder, create no ZIP. |
+| `--zip-only` | Keep only the verified ZIP. Overrides `--no-zip` in either order. |
+| `--setup-git` | Run GitHub login and Git credential setup. Must be used alone. |
+| `--version` | Print the version and exit. |
+| `-h`, `--help` | Print the help text and exit. |
+
+If a path starts with `-`, put every option first, then `--`, then the URL and
+the paths, for example
+`uv run --locked python github_download.py -o out -- REPOSITORY_URL -strange-file.txt`.
+Quote paths containing spaces or shell pattern characters.
 
 ## Download a folder
 

@@ -34,6 +34,8 @@ GH_SETUP_GIT_TIMEOUT = 60
 # argv this module used to build. Building it from this constant keeps the
 # emitted argv identical and removes that finding. Do not inline it back.
 GH_CREDENTIAL_HELPER = "gh auth git-credential"
+# Reported by --version. Keep in step with project.version in pyproject.toml.
+PROGRAM_VERSION = "0.1.0"
 
 
 class DownloadError(RuntimeError):
@@ -718,40 +720,108 @@ def main(argv=None):
     configure_console()
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
-        description="Download complete Git paths, resolve symlinks/submodules/LFS, and ZIP the result.",
-        epilog="--setup-git must be used alone. --zip-only overrides --no-zip in either order.",
+        prog="github_download.py",
+        usage=("%(prog)s [options] URL PATH [PATH ...]\n       %(prog)s --setup-git"),
+        description=(
+            "Copy the files and folders you name out of a Git repository into an\n"
+            "ordinary directory, plus a ZIP of the same content unless you turn it\n"
+            "off. Symlinks become real files, submodules are fetched at their\n"
+            "recorded commits, and Git LFS pointers become their contents.\n"
+            "\n"
+            "The result is a content snapshot, not a clone: it has no .git\n"
+            "directory, no history, no branches and no remote."
+        ),
+        epilog=(
+            "examples:\n"
+            "  %(prog)s https://github.com/OWNER/REPOSITORY.git src/my-package\n"
+            "  %(prog)s https://github.com/OWNER/REPOSITORY.git . --branch v1.0.0\n"
+            "  %(prog)s https://github.com/OWNER/REPOSITORY.git docs --zip-only\n"
+            "  %(prog)s --setup-git\n"
+            "\n"
+            "paths:\n"
+            "  Paths are literal and relative to the repository root; '.' selects the\n"
+            "  whole root. Quote paths containing spaces or shell pattern characters.\n"
+            "  If a path starts with '-', put every option first, then '--', then the\n"
+            "  URL and the paths.\n"
+            "\n"
+            "destination:\n"
+            "  An existing destination folder, file, symlink or ZIP is never\n"
+            "  overwritten. The download fails and names the occupied path, so pass a\n"
+            "  fresh --output or remove the previous result first.\n"
+            "\n"
+            "exit codes:\n"
+            "  0    success.\n"
+            "  1    failure: Git error, unresolvable content, unsupported filename,\n"
+            "       occupied destination, or a ZIP that failed verification.\n"
+            "       The diagnostic is on stderr.\n"
+            "  2    invalid command line.\n"
+            "  130  interrupted with Ctrl-C."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     parser.add_argument(
-        "--setup-git",
-        action="store_true",
-        help="Run GitHub login and Git credential setup; use alone",
+        "--version",
+        action="version",
+        version=f"%(prog)s {PROGRAM_VERSION}",
     )
-    parser.add_argument("url", nargs="?", help="Repository clone URL")
-    parser.add_argument(
+    download = parser.add_argument_group(
+        "download arguments", "Export content from a repository."
+    )
+    download.add_argument(
+        "url",
+        nargs="?",
+        metavar="URL",
+        help="Clone URL of the repository: HTTPS or SSH",
+    )
+    download.add_argument(
         "paths",
         nargs="*",
+        metavar="PATH",
         help="Literal repository-relative files/folders; '.' selects the repository root",
     )
-    parser.add_argument(
+    download.add_argument(
         "-o",
         "--output",
         default="github-download",
-        help="Destination folder (ZIP is <folder>.zip)",
+        metavar="DIR",
+        help=(
+            "Destination folder, which must not exist yet; the ZIP is DIR.zip "
+            "(default: %(default)s)"
+        ),
     )
-    parser.add_argument("-b", "--branch", help="Repository branch or tag")
-    parser.add_argument(
+    download.add_argument(
+        "-b",
+        "--branch",
+        metavar="REF",
+        help="Branch or tag to read; the repository default branch when omitted",
+    )
+    download.add_argument(
         "--use-gh",
         action="store_true",
-        help="Use gh as the HTTPS credential helper for github.com",
+        help=(
+            "Use gh as the HTTPS credential helper for github.com in this download; "
+            "needed only for private repositories when gh is your credential source"
+        ),
     )
-    parser.add_argument(
+    archive = parser.add_argument_group(
+        "archive options", "Choose what is left on disk."
+    )
+    archive.add_argument(
         "--no-zip", action="store_true", help="Keep the folder without creating a ZIP"
     )
-    parser.add_argument(
+    archive.add_argument(
         "--zip-only",
         action="store_true",
-        help="Keep only the verified ZIP; overrides --no-zip",
+        help="Keep only the verified ZIP; overrides --no-zip in either order",
+    )
+    setup = parser.add_argument_group(
+        "GitHub setup", "Configure Git credentials once; not a download."
+    )
+    setup.add_argument(
+        "--setup-git",
+        action="store_true",
+        help="Run GitHub login and Git credential setup; must be used alone",
     )
     option_arguments = (
         arguments[: arguments.index("--")] if "--" in arguments else arguments
