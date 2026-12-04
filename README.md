@@ -26,10 +26,13 @@ uv sync --locked
 This project is **not published to PyPI** and installs no `github-download`
 command on your PATH. You run the script from a checkout, as shown above.
 
-A different, unrelated package named `github-downloader` exists on PyPI
-(upstream `pippidis/github_downloader`). It is not this project — do not
-`pip install` it expecting this tool. Version here: `0.1.0`, with changes
-recorded in [CHANGELOG.md](CHANGELOG.md).
+PyPI does serve near-identical names, and none of them is this project.
+`pip install github-downloader` (and `github_downloader`; PyPI normalization
+makes them one distribution) gets an unrelated package, upstream
+`pippidis/github_downloader` version 0.1.0. `github-download` is a separate
+unrelated tool, version 0.0.1. Do not install either expecting this tool.
+
+Version here: `0.1.0`, with changes recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
