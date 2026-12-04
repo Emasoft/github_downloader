@@ -23,10 +23,13 @@ cd github_downloader
 uv sync --locked
 ```
 
-The project is deliberately **not** packaged: there is no PyPI release, no
-`pip install github_downloader`, and no `github-download` command on your PATH.
-You run the script from a checkout. Version `0.1.0`; changes are recorded in
-[CHANGELOG.md](CHANGELOG.md).
+This project is **not published to PyPI** and installs no `github-download`
+command on your PATH. You run the script from a checkout, as shown above.
+
+A different, unrelated package named `github-downloader` exists on PyPI
+(upstream `pippidis/github_downloader`). It is not this project — do not
+`pip install` it expecting this tool. Version here: `0.1.0`, with changes
+recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
