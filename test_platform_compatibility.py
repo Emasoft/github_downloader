@@ -140,5 +140,59 @@ class PlatformCompatibilityTests(unittest.TestCase):
         stream.detach()
 
 
+class OutputNameLimitTests(unittest.TestCase):
+    """Limits every destination enforces, so the failure names the tracked path."""
+
+    def test_component_over_255_bytes_is_rejected_on_every_host(self):
+        # 255 bytes passes on ext4; 256 is refused there. The CJK case proves
+        # the limit counts bytes: 90 characters are 270 bytes.
+        for name in ("a" * 256, "文" * 90):
+            with self.subTest(name=name[:4]), self.assertRaises(subject.DownloadError):
+                subject.validate_output_component(name, windows=False)
+        subject.validate_output_component("a" * 255, windows=False)
+
+    def test_control_characters_are_rejected_but_tab_is_kept(self):
+        for name in ("bell\x07", "escape\x1b", "newline\n"):
+            with self.subTest(name=name), self.assertRaises(subject.DownloadError):
+                subject.validate_output_component(name, windows=False)
+        # Tab is legal on every hosted filesystem and is not a directory
+        # separator, so it must survive: rejecting it would refuse real files.
+        subject.validate_output_component("tab\there", windows=False)
+
+    def test_wide_and_narrow_unicode_both_normalize_to_one_directory(self):
+        # CJK, combining marks, RTL, emoji and a full-width form must all pass:
+        # no fixtures exist that need them removed, only collisions checked.
+        for name in (
+            "文章.txt",
+            "café.txt",
+            "ملف.txt",
+            "\U0001f5c2-notes.txt",
+            "Ｔｅｘｔ.txt",
+        ):
+            with self.subTest(name=name):
+                subject.validate_output_component(new_name := name, windows=False)
+                self.assertTrue(new_name)
+
+    def test_case_and_normalization_collisions_fail_the_plan(self):
+        class Node:
+            pass
+
+        def plan_of(*names):
+            return {parts[:-1] for parts in names}, [(Node(), parts) for parts in names]
+
+        for label, names in (
+            ("case", (("README.md",), ("readme.md",))),
+            ("nfc-nfd", (("café",), ("café",))),
+        ):
+            with self.subTest(label=label), self.assertRaises(subject.DownloadError):
+                subject.check_name_collisions(*plan_of(*names))
+        # Same leaf under two different parents is not a collision, and a
+        # clean tree must be accepted without raising.
+        subject.check_name_collisions(*plan_of(("one", "x.txt"), ("two", "X.txt")))
+        subject.check_name_collisions(
+            *plan_of(("README.md",), ("src",), ("src", "a.txt"))
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

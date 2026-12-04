@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zipfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -60,11 +61,39 @@ def is_annex_pointer(data):
 
 
 def validate_output_component(name, windows=None):
-    """Reject names that the destination OS would reinterpret or discard."""
+    """Reject a name the destination cannot hold, before anything is written.
+
+    Checks every host, not only Windows: a component over 255 bytes or one
+    carrying a control character fails on Linux and macOS too, and the
+    colons and wildcards Windows forbids fragment paths in other tools.
+    Case-fold and Unicode-normalization collisions are NOT decided here --
+    they depend on the destination filesystem, not on the name alone, and
+    plan_output checks them against the components actually present.
+
+    The 255 limit is applied as bytes on every host because UTF-8 bytes
+    are never fewer than UTF-16 units for the same string: the byte count
+    is therefore at least as strict as the APFS and HFS+ unit count, and
+    exactly the ext4 limit.
+    """
     if windows is None:
         windows = os.name == "nt"
     if name in ("", ".", "..") or "/" in name or "\0" in name:
         raise DownloadError(f"Invalid output filename: {name!r}")
+    # 255 bytes is the ext4 component limit and the strictest of the hosted
+    # filesystems: HFS+ and APFS count 255 UTF-16 units instead, so a CJK
+    # name passes there and still fails on ext4. The count is bytes, not
+    # characters, so a CJK name reaches the limit about a third as soon as
+    # ASCII. Enforcing it makes a name portable, not merely valid here.
+    encoded = os.fsencode(name)
+    if len(encoded) > 255:
+        raise DownloadError(
+            f"Filename exceeds the 255-byte limit of the destination filesystem "
+            f"({len(encoded)} bytes): {name!r}"
+        )
+    # Controls other than tab are invisible in a listing and break almost
+    # every tool that opens the file; tab is legal on every hosted OS.
+    if any(ord(character) < 32 and character != "\t" for character in name):
+        raise DownloadError(f"Filename contains a control character: {name!r}")
     if windows:
         path = PureWindowsPath(name)
         reserved_check = getattr(ntpath, "isreserved", None)
@@ -93,6 +122,40 @@ def validate_output_component(name, windows=None):
             raise DownloadError(
                 f"This tracked filename cannot be represented safely on Windows: {name!r}"
             )
+
+
+def check_name_collisions(directories, files):
+    """Fail before mkdir when two exported names cannot coexist on disk.
+
+    Performing this on the finished plan, rather than on one directory
+    listing, is what makes it correct: a subtree can collect children from
+    two repository locations (two selections, or a directory symlink), so
+    NFC "e-acute" lands beside a rejected NFD one. Left unchecked, both
+    surface only later, as a FileExistsError from mkdir or from the open
+    that names neither tracked path.
+    Two names collide when their case-foldings are equal -- Windows and a
+    macOS volume are both case-insensitive by default -- and also when
+    their NFC normalizations are equal, because macOS stores NFD, so an
+    NFC "e-acute" lands beside a rejected NFD one. Today both surface only
+    as a mid-write FileExistsError naming neither tracked path.
+    """
+    by_parent = defaultdict(set)
+    for parts in directories:
+        if parts:
+            by_parent[parts[:-1]].add(parts[-1])
+    for _, parts in files:
+        by_parent[parts[:-1]].add(parts[-1])
+    for parent, names in by_parent.items():
+        seen = {}
+        for name in sorted(names):
+            for key in {name.casefold(), unicodedata.normalize("NFC", name.casefold())}:
+                other = seen.setdefault(key, name)
+                if other != name:
+                    raise DownloadError(
+                        f"{'/'.join(parent + (name,))!r} cannot coexist with "
+                        f"{'/'.join(parent + (other,))!r} on a case-insensitive "
+                        "or Unicode-normalizing destination filesystem"
+                    )
 
 
 def normalize_paths(paths):
@@ -561,6 +624,7 @@ class ContentResolver:
 
         for parts in selections:
             visit(self.resolve(parts), parts, set())
+        check_name_collisions(directories, files)
         return directories, files
 
 
