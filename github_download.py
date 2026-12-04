@@ -424,6 +424,15 @@ class Repository:
             self.blobs[oid] = self.read(["cat-file", "blob", oid])
         return self.blobs[oid]
 
+    def commit_time(self):
+        """Epoch seconds of the exported commit.
+
+        The clone is shallow (--depth=1), so no per-path history exists in
+        the cache and a file's own last-change time cannot be recovered.
+        The commit being exported is the only timestamp Git can still give.
+        """
+        return int(self.read(["log", "-1", "--format=%ct", self.commit]).strip())
+
     def prefetch(self, object_ids):
         """Fetch missing blobs together, instead of one network fetch per file."""
         object_ids = sorted(set(object_ids))
@@ -717,21 +726,27 @@ def write_export(
     for node, _ in files:
         by_repository[node.repository].append(node)
     print(f"[3/5] Fetching content for {len(files)} exported files...", flush=True)
+    # One call per repository: each exported file carries the time of the
+    # commit it came from. Windows, POSIX, ZIP and filesystem all record some
+    # time; leaving the run time there instead would claim a change nobody made.
+    commit_times = {
+        repository: repository.commit_time() for repository in by_repository
+    }
     for repository, nodes in by_repository.items():
         repository.prepare_files(nodes)
 
     for parts in sorted(directories, key=lambda path: (len(path), path)):
         target = destination.joinpath(*parts)
-        if not parts:
+        try:
             target.mkdir()
-        else:
-            try:
-                target.mkdir()
-            except FileExistsError as error:
-                raise DownloadError(
-                    f"Directory names collide on this filesystem: {'/'.join(parts)!r}"
-                ) from error
-
+        except FileExistsError as error:
+            if not parts:
+                raise
+            raise DownloadError(
+                f"Directory names collide on this filesystem: {'/'.join(parts)!r}"
+            ) from error
+        if parts:
+            print(f"  {target}  OK", flush=True)
     lfs_files = 0
     lfs_checked = False
     for node, output_parts in files:
@@ -744,62 +759,140 @@ def write_export(
                 "A raw blob would not guarantee the complete usable file."
             )
         target = destination.joinpath(*output_parts)
-        size = int(repository.read(["cat-file", "-s", node.oid]))
-        if size < 1024:
-            data = repository.blob(node.oid)
-        elif size <= 32768:
-            data = repository.read(["cat-file", "blob", node.oid])
-        else:
-            data = None
-        if data is not None and is_annex_pointer(data):
-            raise DownloadError(
-                f"{relative!r} is a git-annex pointer. Its payload needs git-annex "
-                "and its configured storage backend; a pointer-only export would be incomplete."
-            )
-        pointer = parse_lfs_pointer(data) if data is not None else None
-        if pointer is not None:
-            if not lfs_checked:
-                result = resolver.runner.run(["lfs", "version"], check=False)
-                if result.returncode != 0:
-                    raise DownloadError(
-                        "Git LFS content was found. Install git-lfs, then rerun this download."
-                    )
-                lfs_checked = True
-            hydrate_lfs_pointer(
-                repository.cache,
-                data,
-                relative,
-                target,
-                git_options=resolver.runner.options,
-                env=repository.environment,
-            )
-            lfs_files += 1
-        else:
-            with target.open("xb") as output:
-                if data is not None:
-                    output.write(data)
-                else:
+        notes = []
+        ending = None
+        # The report line is written inside the guard below, so a file that
+        # fails still shows its own path before the error escapes.
+        try:
+            size = int(repository.read(["cat-file", "-s", node.oid]))
+            if size < 1024:
+                data = repository.blob(node.oid)
+            elif size <= 32768:
+                data = repository.read(["cat-file", "blob", node.oid])
+            else:
+                data = None
+            if data is not None and is_annex_pointer(data):
+                raise DownloadError(
+                    f"{relative!r} is a git-annex pointer. Its payload needs git-annex "
+                    "and its configured storage backend; a pointer-only export would be incomplete."
+                )
+            pointer = parse_lfs_pointer(data) if data is not None else None
+            # Git records exactly two file modes, and both are recorded here
+            # before the file is published: a host filesystem that drops the
+            # execute bit (Windows) still reports the right mode to the ZIP.
+            permissions = 0o755 if node.mode == "100755" else 0o644
+            if pointer is not None:
+                if not lfs_checked:
+                    result = resolver.runner.run(["lfs", "version"], check=False)
+                    if result.returncode != 0:
+                        raise DownloadError(
+                            "Git LFS content was found. Install git-lfs, then rerun this download."
+                        )
+                    lfs_checked = True
+                hydrate_lfs_pointer(
+                    repository.cache,
+                    data,
+                    relative,
+                    target,
+                    git_options=resolver.runner.options,
+                    env=repository.environment,
+                    permissions=permissions,
+                )
+                lfs_files += 1
+                notes.append("LFS pointer hydrated")
+            else:
+
+                def fill(output, data=data, node=node, repository=repository):
+                    if data is not None:
+                        output.write(data)
+                        return
                     resolver.runner.run(
                         ["cat-file", "blob", node.oid],
                         cwd=repository.cache,
                         output=output,
                         environment=repository.environment,
                     )
-        target.chmod(0o755 if node.mode == "100755" else 0o644)
-        if file_modes is not None:
-            file_modes["/".join(output_parts)] = (
-                0o755 if node.mode == "100755" else 0o644
+            if commit_times.get(repository) is not None:
+                export_epoch = commit_times[repository]
+                os.utime(target, (export_epoch, export_epoch))
+            if file_modes is not None:
+                file_modes["/".join(output_parts)] = permissions
+            if line_endings is not None and data is not None and pointer is None:
+                # Classified from the same bytes just written, so a reported
+                # style describes this file and not a re-read that could differ.
+                # Only ordinary blobs qualify: an LFS payload never enters memory
+                # here, and reading it back just to classify it would cost the
+                # whole file for a report nobody asked for.
+                ending = detect_line_endings(data)
+                if ending is not None:
+                    line_endings["/".join(output_parts)] = ending
+            # Both Git modes are reported: a 0644 file is not the default a
+            # reader should have to infer, and Windows cannot store 0755 at
+            # all, so the ZIP is the only place that bit survives.
+            notes.append(f"mode {permissions:04o}")
+            if ending in ("crlf", "cr", "mixed"):
+                notes.append(f"line endings {ending.upper()} kept as stored")
+            print(
+                f"  {target}  OK" + "".join(f"  [{note}]" for note in notes),
+                flush=True,
             )
-        if line_endings is not None and data is not None and pointer is None:
-            # Classified from the same bytes just written, so a reported
-            # style describes this file and not a re-read that could differ.
-            # Only ordinary blobs qualify: an LFS payload never enters memory
-            # here, and reading it back just to classify it would cost the
-            # whole file for a report nobody asked for.
-            ending = detect_line_endings(data)
-            if ending is not None:
-                line_endings["/".join(output_parts)] = ending
+        except DownloadError as error:
+            print(f"  {target}  ERROR: {error}", flush=True)
+            raise
+        except (OSError, ValueError) as error:
+            print(f"  {target}  ERROR: {error}", flush=True)
+            raise
+    print(
+        "\nTimestamps: every file carries the exported commit's time; Git "
+        "stores no per-file modification time.",
+        flush=True,
+    )
+    print(
+        "Not preserved on any platform: owner and group, ACLs and extended "
+        "attributes, inode change and creation time."
+        + (
+            " The executable bit is kept in the ZIP but not on disk here."
+            if os.name == "nt"
+            else ""
+        ),
+        flush=True,
+    )
     return len(files), len(resolver.resolved_links), len(resolver.mounts), lfs_files
+
+
+def create_file_atomically(target, permissions, fill):
+    """Write one exported file through a sibling temporary file.
+
+    The bytes land in a temporary name inside the destination directory and
+    are renamed into place only once they are complete, so nothing that reads
+    the export can ever see a half-written file. The mode is applied to the
+    temporary file before the rename, so the published name never exists with
+    the wrong permission either -- notably a mode a later step would refuse to
+    fix because the file had already been made read-only. Both names sit in
+    the same directory, so the rename is a same-filesystem operation and
+    cannot silently degrade into a copy.
+
+    ``fill`` receives the open binary file and writes the content.
+    """
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{target.name}-", suffix=".part", dir=target.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        output = os.fdopen(descriptor, "wb")
+        try:
+            fill(output)
+            output.flush()
+            # Forced before the rename: a crash after it must not expose
+            # bytes that never reached the disk.
+            os.fsync(output.fileno())
+        finally:
+            output.close()
+        os.chmod(temporary, permissions)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def detect_line_endings(data):
@@ -1427,7 +1520,18 @@ def create_zip(destination, file_modes=None):
                     current, relative_directory, strict_timestamps=False
                 )
                 directory_info.create_system = 3
-                directory_info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+                # Read the directory's own mode so the ZIP records what is on
+                # disk. Windows reports no Unix bits (its directories come back
+                # as 0o666), so a mode with no execute bit falls back to 0o755
+                # rather than producing folders that cannot be entered.
+                directory_permissions = stat.S_IMODE(
+                    os.stat(current, follow_symlinks=False).st_mode
+                )
+                if not directory_permissions & 0o111:
+                    directory_permissions = 0o755
+                directory_info.external_attr = (
+                    (stat.S_IFDIR | directory_permissions) << 16
+                ) | 0x10
                 archive.writestr(directory_info, b"")
                 expected_members.append(relative_directory)
                 for name in file_names:
@@ -1480,13 +1584,25 @@ def create_zip(destination, file_modes=None):
         temporary_path.unlink(missing_ok=True)
 
 
+def clear_read_only_and_retry(function, path, exception):
+    """Let rmtree remove an entry whose permission denies the deletion.
+
+    An exported folder can hold a read-only directory once a
+    permission-preserving copy has touched it, and `--zip-only` would then
+    fail halfway through its own cleanup. Retrying one entry after widening
+    its own mode is enough: the parent stays as it was.
+    """
+    Path(path).chmod(stat.S_IRWXU)
+    function(path)
+
+
 def package_download(destination, no_zip=False, zip_only=False, file_modes=None):
     """ZIP by default; remove the exported directory only after verification."""
     if no_zip and not zip_only:
         return None
     archive_path = create_zip(destination, file_modes=file_modes)
     if zip_only:
-        shutil.rmtree(destination)
+        shutil.rmtree(destination, onexc=clear_read_only_and_retry)
     return archive_path
 
 
@@ -1565,7 +1681,13 @@ def parse_lfs_pointer(data):
 
 
 def hydrate_lfs_pointer(
-    repository, pointer_data, repository_path, destination, git_options=None, env=None
+    repository,
+    pointer_data,
+    repository_path,
+    destination,
+    git_options=None,
+    env=None,
+    permissions=None,
 ):
     """Download one pointer's bytes, verify them, and remove failed output.
 
@@ -1575,6 +1697,9 @@ def hydrate_lfs_pointer(
     executable: the program below is the fixed literal "git", every value is a
     separate argv element, and no shell is involved, so neither an option nor a
     repository path can ever select or splice the command that runs.
+    The bytes are staged under a temporary name in the destination directory,
+    so an interrupted transfer leaves the destination absent rather than
+    truncated.
     """
     pointer = parse_lfs_pointer(pointer_data)
     if pointer is None:
@@ -1604,10 +1729,16 @@ def hydrate_lfs_pointer(
         repository_path,
     ]
 
-    # Opening exclusively prevents a failed operation from replacing old data.
+    # Written under a temporary name and published only after the digest
+    # matches. A failed or truncated transfer therefore cannot replace
+    # existing data, and a verified file never appears before it is complete.
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}-", suffix=".part", dir=destination.parent
+    )
+    temporary = Path(temporary_name)
     try:
-        with destination.open("xb") as output:
-            try:
+        try:
+            with os.fdopen(descriptor, "wb") as output:
                 subprocess.run(
                     command,
                     cwd=repository,
@@ -1618,20 +1749,16 @@ def hydrate_lfs_pointer(
                     timeout=GIT_COMMAND_TIMEOUT,
                 )
                 output.flush()
-            except BaseException:
-                output.close()
-                destination.unlink()
-                raise
-    except subprocess.TimeoutExpired as error:
-        raise DownloadError(
-            "Git LFS content download did not finish within "
-            f"{GIT_COMMAND_TIMEOUT} seconds."
-        ) from error
+                os.fsync(output.fileno())
+        except subprocess.TimeoutExpired as error:
+            raise DownloadError(
+                "Git LFS content download did not finish within "
+                f"{GIT_COMMAND_TIMEOUT} seconds."
+            ) from error
 
-    digest = hashlib.sha256()
-    size = 0
-    try:
-        with destination.open("rb") as output:
+        digest = hashlib.sha256()
+        size = 0
+        with temporary.open("rb") as output:
             for block in iter(lambda: output.read(1024 * 1024), b""):
                 digest.update(block)
                 size += len(block)
@@ -1645,9 +1772,11 @@ def hydrate_lfs_pointer(
             raise ValueError(
                 f"Git LFS output failed size verification: {repository_path}"
             )
-    except BaseException:
-        destination.unlink()
-        raise
+        if permissions is not None:
+            os.chmod(temporary, permissions)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
     return size
 
 

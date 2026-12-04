@@ -275,6 +275,9 @@ class LineEndingTests(unittest.TestCase):
             def prepare_files(self, nodes):
                 return None
 
+            def commit_time(self):
+                return 1700000000
+
             def read(self, arguments, **kwargs):
                 return str(len(payloads[arguments[-1]])).encode()
 
@@ -333,6 +336,9 @@ class LineEndingTests(unittest.TestCase):
             def prepare_files(self, nodes):
                 return None
 
+            def commit_time(self):
+                return 1700000000
+
             def read(self, arguments, **kwargs):
                 return str(len(payloads[arguments[-1]])).encode()
 
@@ -380,6 +386,86 @@ class LineEndingTests(unittest.TestCase):
                 sorted(p.name for p in destination.iterdir()),
                 sorted(payloads),
             )
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_a_failed_write_leaves_neither_the_file_nor_a_leftover(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "half.txt"
+
+            def fill(output):
+                output.write(b"partial")
+                raise RuntimeError("simulated failure")
+
+            with self.assertRaises(RuntimeError):
+                subject.create_file_atomically(target, 0o644, fill)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_the_mode_is_set_before_the_bytes_are_published(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "run.sh"
+
+            def fill(output):
+                output.write(b"#!/bin/sh\n")
+
+            subject.create_file_atomically(target, 0o755, fill)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+            self.assertEqual(target.read_bytes(), b"#!/bin/sh\n")
+            self.assertEqual(list(Path(temporary).iterdir()), [target])
+
+    def test_zip_records_the_directory_mode_from_disk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "skill"
+            (root / "locked").mkdir(parents=True)
+            (root / "locked" / "a.txt").write_text("x\n", encoding="utf-8")
+            (root / "locked").chmod(0o750)
+            archive_path = subject.create_zip(root)
+            with zipfile.ZipFile(archive_path) as archive:
+                mode = archive.getinfo("skill/locked/").external_attr >> 16
+            self.assertEqual(stat.S_IMODE(mode), 0o750)
+
+    def test_a_failing_file_names_its_path_and_the_error(self):
+        runner = mock.Mock()
+        runner.run.return_value = mock.Mock(returncode=0)
+        repository = mock.Mock()
+        repository.cache = Path("/repo")
+        repository.environment = {}
+        repository.filters = {"broken.txt": "unspecified"}
+        repository.read.side_effect = OSError("disk on fire")
+
+        node = mock.Mock()
+        node.repository = repository
+        node.local_parts = ("broken.txt",)
+        node.oid = "deadbeef"
+        node.mode = "100644"
+
+        resolver = mock.Mock()
+        resolver.runner = runner
+        resolver.plan.return_value = ((), [(node, ("broken.txt",))])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "out"
+            destination.mkdir()
+            printed = []
+            with (
+                mock.patch(
+                    "builtins.print",
+                    side_effect=lambda *a, **k: printed.append(a[0]),
+                ),
+                self.assertRaises(OSError),
+            ):
+                subject.write_export(resolver, (), destination)
+            self.assertTrue(
+                any("broken.txt" in line and "ERROR:" in line for line in printed),
+                printed,
+            )
+
+    def test_mode_reported_matches_what_was_given(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "plain.txt"
+            subject.create_file_atomically(target, 0o644, lambda out: out.write(b"x"))
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
 
 
 if __name__ == "__main__":

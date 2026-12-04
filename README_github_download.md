@@ -179,6 +179,25 @@ be identified; the downloader itself will not change it. If you want line
 endings normalized, do it after the export with a tool that states what it
 changes.
 
+### How the files are written
+
+Every file is written under a temporary name in its own folder and renamed
+into place once it is complete, so an interrupted run never leaves a
+half-written file behind. The complete folder is published the same way: it
+is assembled in a temporary directory next to the destination and moved in
+one step, so the destination is either absent or whole. The folder is moved
+into place with a single atomic replace where the platform has one; on
+Windows the move is an ordinary rename, which still leaves the destination
+absent rather than half-populated.
+
+File modes come from Git, not from this machine: a file recorded as
+executable stays executable, everything else stays readable. The same modes
+go into the ZIP, including the ones a host filesystem cannot express, so an
+archive made on Windows still extracts with the right permissions on Linux.
+A ZIP of a read-only folder can be removed without a manual `chmod`. File
+timestamps are set to the exported commit's time, because a shallow clone
+carries no per-file history.
+
 ## GitHub setup
 
 Run once:
