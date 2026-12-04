@@ -45,8 +45,8 @@ This creates `my-package-download/src/my-package/` and `my-package-download.zip`
 
 - **[uv](https://docs.astral.sh/uv/)** and the pinned **Python 3.13.18**
   (`.python-version`). `uv` installs the interpreter on demand.
-- **Git** on `PATH`, able to make partial and shallow clones (Git 2.30 or
-  later). The project is tested with Git 2.56.1.
+- **Git** on `PATH`, able to make partial and shallow clones. The project is
+  tested with Git 2.56.1; older versions are not verified.
 - **Git LFS** on `PATH` only when a selected file or referenced target uses
   LFS.
 - **GitHub CLI (`gh`)** only for `--setup-git`, `--use-gh`, or a Git credential
@@ -69,7 +69,7 @@ paths. Use `--branch` to select a branch or tag.
 | Option | Effect |
 | --- | --- |
 | `-o`, `--output DIR` | Destination folder. Default `github-download`. The ZIP is `<DIR>.zip`. |
-| `-b`, `--branch REF` | Branch or tag to read. Default: the repository's default branch. |
+| `-b`, `--branch REF` | Branch or tag to read; when omitted, the repository's default branch is used. |
 | `--no-zip` | Keep the folder, create no ZIP. |
 | `--zip-only` | Create and verify the ZIP, then remove the folder. Wins over `--no-zip` in either order. |
 | `--use-gh` | Use `gh` as the credential helper for this download only. |

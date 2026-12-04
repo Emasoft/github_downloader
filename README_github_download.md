@@ -23,8 +23,8 @@ default. The script is standalone and uses only Python's standard library.
 
 - Python 3.13.18, the version pinned in `.python-version`. Every command below
   runs through `uv run --locked`, which fetches that interpreter when needed.
-- A Git installation supporting partial and shallow clones (Git 2.30 or later).
-  Tested with Git 2.56.1.
+- A Git installation able to make partial and shallow clones. Tested with Git
+  2.56.1; older versions are not verified by this project.
 - GitHub CLI (`gh`) for `--setup-git` or `--use-gh`. Tested with gh 2.46.0.
 - Git LFS (`git-lfs`) if a selected file or a referenced target uses LFS.
   Tested with Git LFS 3.6.1. Direct LFS downloads do not require a separate
