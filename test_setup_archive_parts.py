@@ -327,8 +327,10 @@ class CommandLineTests(unittest.TestCase):
     def test_program_version_matches_pyproject(self):
         """The --version string must track project.version, which nothing else checks."""
         text = (Path(__file__).resolve().parent / "pyproject.toml").read_text("utf-8")
-        declared = re.search(r'(?m)^version = "([^"]+)"$', text)
-        self.assertIsNotNone(declared, "pyproject.toml declares no project version")
+        project = re.search(r"(?ms)^\[project\]\n(.*?)(?=^\[|\Z)", text)
+        self.assertIsNotNone(project, "pyproject.toml has no [project] table")
+        declared = re.search(r'(?m)^version = "([^"]+)"$', project.group(1))
+        self.assertIsNotNone(declared, "[project] declares no version")
         self.assertEqual(subject.PROGRAM_VERSION, declared.group(1))
 
     def test_version_prints_version_and_exits_zero(self):
