@@ -388,6 +388,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("git-lfs is needed only when the selected content uses LFS", flat)
         self.assertIn("URL is rejected", flat)
         self.assertIn("advisory reminder to run --setup-git", flat)
+        self.assertIn('-o DIR" and "-oDIR" all mean the same thing', flat)
+        self.assertIn("Long options are never abbreviated", flat)
         self.assertIn("130 interrupted with Ctrl-C.", flat)
 
     def test_normal_mode_prints_advisory_and_continues(self):
@@ -459,6 +461,116 @@ class CommandLineTests(unittest.TestCase):
                     self.assertEqual(
                         archive.read(f"{directory.name}/SKILL.md"), b"# Skill\n"
                     )
+
+    def _run_main(self, arguments):
+        """Call main with the network-free bits mocked; return the download call."""
+        with (
+            mock.patch.object(subject, "check_github_setup", return_value=True),
+            mock.patch.object(subject, "download_repo") as download,
+        ):
+            self.assertEqual(subject.main(arguments), 0)
+        return download.call_args
+
+    def test_option_value_accepts_both_spellings(self):
+        """`--opt=v`, `--opt v`, `-o v` and `-ov` must agree, values with spaces included."""
+        cases = {
+            "long equals": ["--output=my dir"],
+            "long spaced": ["--output", "my dir"],
+            "short spaced": ["-o", "my dir"],
+            "short glued": ["-omy dir"],
+            "short equals": ["-o=my dir"],
+        }
+        for name, spelling in cases.items():
+            with self.subTest(spelling=name):
+                arguments = ["https://github.com/example/repo", "skill", *spelling]
+                call = self._run_main(arguments)
+                self.assertEqual(call.args[2], "my dir")
+
+    def test_branch_accepts_both_spellings(self):
+        cases = {
+            "long equals": ["--branch=feat/a b"],
+            "long spaced": ["--branch", "feat/a b"],
+            "short spaced": ["-b", "feat/a b"],
+            "short glued": ["-bfeat/a b"],
+        }
+        for name, spelling in cases.items():
+            with self.subTest(spelling=name):
+                arguments = ["https://github.com/example/repo", "skill", *spelling]
+                call = self._run_main(arguments)
+                self.assertEqual(call.kwargs["branch"], "feat/a b")
+
+    def test_option_value_may_start_with_a_dash(self):
+        # A separate argument cannot start with '-': argparse reads it as a new
+        # option and refuses. The attached forms are the way to pass one, so
+        # the help names both when it explains '-' handling.
+        call = self._run_main(
+            ["https://github.com/example/repo", "skill", "--output=-draft"]
+        )
+        self.assertEqual(call.args[2], "-draft")
+        with (
+            mock.patch.object(subject, "check_github_setup", return_value=True),
+            mock.patch.object(subject, "download_repo"),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            subject.main(["https://github.com/example/repo", "skill", "-o", "-draft"])
+        self.assertEqual(result.exception.code, 2)
+
+    def test_repeated_scalar_option_keeps_the_last_value(self):
+        call = self._run_main(
+            [
+                "https://github.com/example/repo",
+                "skill",
+                "-o",
+                "first",
+                "-o",
+                "second",
+                "-b",
+                "one",
+                "--branch=two",
+            ]
+        )
+        self.assertEqual(call.args[2], "second")
+        self.assertEqual(call.kwargs["branch"], "two")
+
+    def test_empty_output_value_fails_before_any_network_export(self):
+        # The parser accepts `--output=` and passes an empty string through;
+        # download_repo resolves it to the current directory, finds it already
+        # occupied, and fails closed instead of writing somewhere unnamed. Only
+        # the Git lookup is stubbed, so the failure really is the occupancy
+        # check and not a mocked return value.
+        error = io.StringIO()
+        with (
+            mock.patch.object(subject, "check_github_setup", return_value=True),
+            mock.patch.object(subject.shutil, "which", return_value="/synthetic/git"),
+            contextlib.redirect_stderr(error),
+        ):
+            self.assertEqual(
+                subject.main(["https://github.com/example/repo", "skill", "--output="]),
+                1,
+            )
+        self.assertIn("already exists", error.getvalue())
+
+    def test_quotes_stay_literal_because_the_shell_strips_them(self):
+        # main() receives an argv the shell already split, so a quote that
+        # survives into a value is a literal character, not a delimiter. The
+        # help must send readers to their shell's own quoting rules.
+        for quoted in ('"my dir"', "'my dir'"):
+            with self.subTest(value=quoted):
+                call = self._run_main(
+                    ["https://github.com/example/repo", "skill", "--output", quoted]
+                )
+                self.assertEqual(call.args[2], quoted)
+
+    def test_abbreviated_long_option_is_rejected(self):
+        with (
+            mock.patch.object(subject, "check_github_setup", return_value=True),
+            mock.patch.object(subject, "download_repo"),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as result,
+        ):
+            subject.main(["https://github.com/example/repo", "skill", "--out=x"])
+        self.assertEqual(result.exception.code, 2)
 
 
 if __name__ == "__main__":
