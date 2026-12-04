@@ -1,10 +1,10 @@
 ---
 trdd-id: Y5QTAHMI
 title: Unverified export paths in the portability test suite
-column: todo
-status: tasked
+column: complete
+status: archived
 created: 2026-12-05T00:00:36+0100
-updated: 2026-12-05T00:00:36+0100
+updated: 2026-12-05T00:02:01+0100
 current-owner: user
 created-by: user
 task-type: bugfix
@@ -35,3 +35,9 @@ Acceptance criteria:
 ## Approval log
 
 - 2026-12-05T00:00:36+0100 — MANDATE issued by user (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+- 2026-12-05T00:02:01+0100 — COMPLETE by user. closed by 8d1493a.
+
+## Acceptance criteria
+
+- [x] the mode annotation is asserted for both Git modes
+- [x] the summary is asserted both when stamped and when resolution fails

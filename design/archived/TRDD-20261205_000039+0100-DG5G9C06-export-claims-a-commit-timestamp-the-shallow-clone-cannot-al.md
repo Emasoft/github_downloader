@@ -1,10 +1,10 @@
 ---
 trdd-id: DG5G9C06
 title: Export claims a commit timestamp the shallow clone cannot always supply
-column: todo
-status: tasked
+column: complete
+status: archived
 created: 2026-12-05T00:00:39+0100
-updated: 2026-12-05T00:01:39+0100
+updated: 2026-12-05T00:01:59+0100
 current-owner: user
 created-by: user
 task-type: bugfix
@@ -36,3 +36,9 @@ Acceptance criteria:
 ## Approval log
 
 - 2026-12-05T00:00:39+0100 — MANDATE issued by user (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+- 2026-12-05T00:01:59+0100 — COMPLETE by user. fixed in 8d1493a.
+
+## Acceptance criteria
+
+- [x] the summary counts stamped files instead of claiming all of them
+- [x] an unresolvable commit time is named in the output
