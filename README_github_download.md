@@ -14,6 +14,7 @@ default. The script is standalone and uses only Python's standard library.
 - [Command-line options](#command-line-options)
 - [Download a folder](#download-a-folder)
 - [ZIP choices](#zip-choices)
+- [Turning the checks off](#turning-the-checks-off)
 - [Additional examples](#additional-examples)
 - [Use cases](#use-cases)
 - [How references are handled](#how-references-are-handled)
@@ -220,6 +221,7 @@ usage: github_download.py [options] URL PATH [PATH ...]
 | `--use-gh` | Use `gh` as the HTTPS credential helper for `github.com` in this download. Needed only for a private repository when `gh` is your credential source. Requires `gh` on `PATH` and an `https://github.com` URL without embedded credentials; any other URL is rejected. |
 | `--no-zip` | Keep the folder, create no ZIP. |
 | `--zip-only` | Keep only the verified ZIP. Overrides `--no-zip` in either order. |
+| `--no-checks` | Skip the portable-filename checks and the destination-name limit. |
 | `--setup-git` | Run GitHub login and Git credential setup. Must be used alone. |
 | `--version` | Print the version and exit. |
 | `-h`, `--help` | Print the help text and exit. |
@@ -274,6 +276,20 @@ permission bits is up to that utility.
 `--zip-only` reduces the final retained files. Creating a ZIP still needs
 temporary disk space for the exported folder and the ZIP at the same time.
 Git caches are removed before ZIP creation.
+
+### Turning the checks off
+
+`--no-checks` disables the portable-filename rules and the destination-name
+limit. It does not disable content resolution: symlinks, submodules, LFS and
+git-annex are still checked, because a failure there produces an incomplete
+export rather than an awkward name.
+
+Use it when the export is going somewhere that never sees Windows and a
+tracked name the rules reject is genuinely wanted. The trade is real: a name
+these rules reject may write successfully here and still fail, or silently
+arrive under a different name, after a copy to a case-insensitive or Windows
+destination. A name collision is not detected up front any more either, so it
+fails mid-write instead of before anything is created.
 
 ## Additional examples
 
@@ -434,6 +450,15 @@ published only after resolution and hydration succeed. Errors during that
 phase leave neither a completed destination nor a ZIP. A later packaging
 failure preserves the completed destination. Interrupted operations return
 exit code 130; ordinary errors return 1; argument errors return 2.
+
+Interruption is handled, not merely survived. Ctrl-C, `SIGTERM` and `SIGHUP`
+all unwind the temporary workspace, so a cancelled export leaves no
+half-written content beside the destination. `SIGKILL` cannot be caught, so
+each run also sweeps workspaces whose owning process is gone before it
+starts; a workspace belonging to a live run is never touched. The one
+unavoidable gap is a kill between reserving the destination name and renaming
+the finished folder into place, which can leave an empty destination
+directory; the next run reports it as occupied rather than overwriting it.
 
 ## Validation
 
