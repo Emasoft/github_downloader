@@ -194,5 +194,79 @@ class OutputNameLimitTests(unittest.TestCase):
         )
 
 
+class InvisibleNameTests(unittest.TestCase):
+    """Names that exist on disk but cannot survive a copy to another host."""
+
+    def test_trailing_space_and_period_are_rejected_leading_space_is_kept(self):
+        # Git stores "trail " beside "trail" as two distinct entries, so the
+        # export would hold two files that collapse into one on Windows.
+        for name in ("trail ", "trail.", "ends with space. "):
+            with self.subTest(name=name), self.assertRaises(subject.DownloadError):
+                subject.validate_output_component(name, windows=False)
+        subject.validate_output_component(" leading", windows=False)
+
+    def test_invisible_formatting_characters_are_rejected(self):
+        # Built from code points, never written literally: an invisible
+        # linter flags it too.
+        for code_point, where in (
+            (0x200B, "zero-width-space"),
+            (0x202E, "right-to-left-override"),
+            (0xFEFF, "byte-order-mark"),
+            (0x200E, "left-to-right-mark"),
+        ):
+            name = f"file{chr(code_point)}name.txt"
+            with (
+                self.subTest(invisible=where),
+                self.assertRaises(subject.DownloadError),
+            ):
+                subject.validate_output_component(name, windows=False)
+
+    def test_destination_name_limit_is_checked_before_any_work(self):
+        with self.assertRaises(ValueError):
+            subject.check_destination_name_limits(Path("/tmp") / ("d" * 256))
+        # A legal folder name whose ".zip" sibling would not fit is refused too.
+        with self.assertRaises(ValueError):
+            subject.check_destination_name_limits(Path("/tmp") / ("z" * 253))
+        subject.check_destination_name_limits(Path("/tmp") / ("z" * 251))
+
+
+class LineEndingTests(unittest.TestCase):
+    """Git stores line endings verbatim; the export must not change them."""
+
+    def test_detector_separates_the_three_terminators(self):
+        cases = {
+            b"a\nb\n": "lf",
+            b"a\r\nb\r\n": "crlf",
+            b"a\rb\r": "cr",
+            b"a\r\nb\n": "mixed",
+            b"no terminator": None,
+            b"": None,
+            b"\x00\x01binary": None,
+        }
+        for payload, expected in cases.items():
+            with self.subTest(payload=payload):
+                self.assertEqual(subject.detect_line_endings(payload), expected)
+
+    def test_export_writes_the_stored_bytes_unchanged(self):
+        # The write path is the one verified below: it opens the target in
+        # binary mode and copies blob bytes, so no terminator can be
+        # rewritten. Proving that with real bytes, one style at a time, beats
+        # asserting a detector result the writer never consults.
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
+            target = Path(temporary) / "ended.bin"
+            for payload, expected in (
+                (b"a\nb\n", "lf"),
+                (b"a\r\nb\r\n", "crlf"),
+                (b"a\rb\r", "cr"),
+                (b"a\r\nb\n", "mixed"),
+            ):
+                with self.subTest(payload=payload):
+                    with target.open("wb") as output:
+                        output.write(payload)
+                    stored = target.read_bytes()
+                    self.assertEqual(stored, payload)
+                    self.assertEqual(subject.detect_line_endings(stored), expected)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

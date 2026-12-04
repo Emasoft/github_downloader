@@ -94,6 +94,25 @@ def validate_output_component(name, windows=None):
     # every tool that opens the file; tab is legal on every hosted OS.
     if any(ord(character) < 32 and character != "\t" for character in name):
         raise DownloadError(f"Filename contains a control character: {name!r}")
+    # A trailing space or period is legal on APFS and ext4 but Windows strips
+    # them, so the file would arrive under a different name there. Refusing it
+    # keeps one export correct on every host instead of silently renamed.
+    if name.endswith((" ", ".")):
+        raise DownloadError(
+            f"Filename ends with a space or a period, which Windows cannot "
+            f"represent: {name!r}"
+        )
+    # Format characters (zero-width space, bidi overrides, BOM) render as
+    # nothing: two files can look identical in a listing while differing on
+    # disk, and a right-to-left override can disguise an extension.
+    invisible = [
+        character for character in name if unicodedata.category(character) == "Cf"
+    ]
+    if invisible:
+        raise DownloadError(
+            f"Filename contains an invisible formatting character "
+            f"(U+{ord(invisible[0]):04X}): {name!r}"
+        )
     if windows:
         path = PureWindowsPath(name)
         reserved_check = getattr(ntpath, "isreserved", None)
@@ -710,6 +729,56 @@ def write_export(resolver, selections, destination, file_modes=None):
     return len(files), len(resolver.resolved_links), len(resolver.mounts), lfs_files
 
 
+def detect_line_endings(data):
+    """Classify a text file's line endings so an export can report them.
+
+    Returns None for anything that is not text: only CR, LF and TAB are
+    treated as control characters, so a binary payload carrying other
+    control bytes keeps whatever terminators it happens to contain
+    (usually none) instead of being reported as malformed text.
+
+    Nothing here rewrites bytes. Git stores blobs verbatim and the export
+    writes them verbatim, so a file's line endings are already preserved;
+    this exists to make a mixed or CRLF file visible before it reaches an
+    editor that would silently "fix" it.
+    """
+    special = {0x0D, 0x0A, 0x09}
+    if any(byte < 0x20 and byte not in special for byte in data):
+        return None
+    carriage = data.count(b"\r\n")
+    bare_cr = data.count(b"\r") - carriage
+    bare_lf = data.count(b"\n") - carriage
+    kinds = sum(count > 0 for count in (carriage, bare_cr, bare_lf))
+    if kinds == 0:
+        return None
+    if kinds > 1:
+        return "mixed"
+    if carriage:
+        return "crlf"
+    return "cr" if bare_cr else "lf"
+
+
+def check_destination_name_limits(destination):
+    """Refuse a destination the host cannot hold, before any work starts.
+
+    The destination name is supplied by the caller, not by the repository,
+    so it skips the per-component export check entirely and today fails
+    with a bare ENAMETOOLONG after the clone. The ZIP name adds a ".zip"
+    suffix, which can push a legal name over the limit on its own.
+    """
+    for candidate in (destination.name, destination.name + ".zip"):
+        encoded = os.fsencode(candidate)
+        if len(encoded) > 255:
+            raise ValueError(
+                f"Destination name exceeds the 255-byte limit of the destination "
+                f"filesystem ({len(encoded)} bytes): {candidate!r}"
+            )
+        if any(ord(character) < 32 for character in candidate):
+            raise ValueError(
+                f"Destination name contains a control character: {candidate!r}"
+            )
+
+
 def download_repo(
     url, paths, destination, branch=None, use_gh=False, no_zip=False, zip_only=False
 ):
@@ -718,6 +787,7 @@ def download_repo(
         raise FileNotFoundError("Git is required; install it and add it to PATH.")
     url, authentication = github_authentication(url, use_gh)
     destination = Path(destination).expanduser().absolute()
+    check_destination_name_limits(destination)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
     destination = destination.resolve()
