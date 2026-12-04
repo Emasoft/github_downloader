@@ -8,6 +8,7 @@ default. The script is standalone and uses only Python's standard library.
 ## Contents
 
 - [Requirements](#requirements)
+- [Install as a command](#install-as-a-command)
 - [Platform compatibility](#platform-compatibility)
 - [GitHub setup](#github-setup)
 - [Command-line options](#command-line-options)
@@ -24,12 +25,83 @@ default. The script is standalone and uses only Python's standard library.
 
 - Python 3.13.18, the version pinned in `.python-version`. Every command below
   runs through `uv run --locked`, which fetches that interpreter when needed.
+  [Install as a command](#install-as-a-command) is the one route that does not
+  use `uv`.
 - A Git installation able to make partial and shallow clones. Tested with Git
   2.56.1; older versions are not verified by this project.
 - GitHub CLI (`gh`) for `--setup-git` or `--use-gh`. Tested with gh 2.46.0.
 - Git LFS (`git-lfs`) if a selected file or a referenced target uses LFS.
   Tested with Git LFS 3.6.1. Direct LFS downloads do not require a separate
   `git lfs install` invocation.
+
+## Install as a command
+
+The downloader is a single standard-library module, so "installing" it means
+placing one file on your `PATH`. Nothing here needs `uv` or any package. Git
+stays required, and `gh` / `git-lfs` stay optional as listed above.
+
+**macOS and Linux**
+
+```bash
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/github_download \
+  https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+chmod +x ~/.local/bin/github_download
+```
+
+`~/.local/bin` is a common convention but not a universal PATH entry. Verify,
+and add it only if the command is not found:
+
+```bash
+command -v github_download || echo "not on PATH yet"
+```
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
+. ~/.zshrc                                                # or: . ~/.bashrc
+```
+
+**Windows (PowerShell)**
+
+```powershell
+$Bin = "$HOME\.local\bin"
+New-Item -ItemType Directory -Force $Bin | Out-Null
+Invoke-WebRequest -UseBasicParsing -OutFile "$Bin\github_download.py" `
+  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+[Environment]::SetEnvironmentVariable(
+  "Path", "$([Environment]::GetEnvironmentVariable('Path','User'));$Bin", "User")
+```
+
+Open a new terminal, then call `python github_download.py …`. Naming the
+interpreter explicitly sidesteps `PATHEXT` and file-association settings that
+this project does not otherwise depend on.
+
+Both snippets fetch the `github_download.py` at the root of the `v0.2.0` tag
+itself, not a release attachment.
+
+**Verify the bytes.** `v0.2.0`'s `github_download.py` is
+
+```
+faeeea6d8ce4f1f878b1cd14b40fa359877ba4c2a17e3bbca4c82b3ac90179e1
+```
+
+```bash
+shasum -a 256 ~/.local/bin/github_download    # macOS, or: sha256sum on Linux
+```
+
+This detects a damaged or transit-altered download. It is not a signature: the
+digest ships in the same repository, so it cannot vouch for the upstream.
+
+**Upgrade** by downloading a newer tag over the same path; **remove** by
+deleting the file (`rm ~/.local/bin/github_download`, or
+`Remove-Item "$HOME\.local\bin\github_download.py"`).
+
+**Interpreter.** This route uses whatever `python3` the system provides. A full
+export — folder, ZIP and a resolved symlink — was run under CPython 3.9, 3.10,
+3.11, 3.12, 3.13 and 3.14 with exit 0 and identical output each time, but that
+was a manual check: the test suite and the CI matrix cover only 3.13.18, the
+version `.python-version` pins and `requires-python` allows.
+
 
 ## Platform compatibility
 

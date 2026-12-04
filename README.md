@@ -23,8 +23,11 @@ cd github_downloader
 uv sync --locked
 ```
 
-This project is **not published to PyPI** and installs no `github-download`
-command on your PATH. You run the script from a checkout, as shown above.
+This project is **not published to PyPI**, and nothing installs a
+`github-download` command (with the dash) on your PATH — that spelling belongs
+to an unrelated tool. The section below shows how to put this project's own
+`github_download` (with the underscore) on PATH if you would rather run it as a
+command than from a checkout.
 
 PyPI does serve near-identical names, and none of them is this project.
 `pip install github-downloader` (and `github_downloader`; PyPI normalization
@@ -33,6 +36,87 @@ makes them one distribution) gets an unrelated package, upstream
 unrelated tool, version 0.0.1. Do not install either expecting this tool.
 
 Version here: `0.2.0`, with changes recorded in [CHANGELOG.md](CHANGELOG.md).
+
+### Install as a command
+
+The downloader is one standard-library Python file, so installing it is copying
+that file somewhere on your PATH. No packages, and no `uv` for this route. You
+still need **Git**; `gh` and `git-lfs` stay optional exactly as under
+[Requirements](#requirements).
+
+**macOS and Linux**
+
+```bash
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/github_download \
+  https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+chmod +x ~/.local/bin/github_download
+```
+
+`~/.local/bin` is not on every PATH by default. Check it:
+
+```bash
+command -v github_download || echo "not on PATH yet"
+```
+
+If that prints `not on PATH yet`, add the directory in your shell's startup
+file — `~/.zshrc` for zsh, `~/.bashrc` for bash — then reload it:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
+. ~/.zshrc                                                # or: . ~/.bashrc
+```
+
+**Windows (PowerShell)**
+
+```powershell
+$Bin = "$HOME\.local\bin"
+New-Item -ItemType Directory -Force $Bin | Out-Null
+Invoke-WebRequest -UseBasicParsing -OutFile "$Bin\github_download.py" `
+  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.0/github_download.py
+[Environment]::SetEnvironmentVariable(
+  "Path", "$([Environment]::GetEnvironmentVariable('Path','User'));$Bin", "User")
+```
+
+Open a new terminal afterwards, then run `python github_download.py …`. Using
+the interpreter explicitly works whatever your `PATHEXT` and file associations
+are set to; if you prefer a bare command name, rename the file to drop `.py` and
+place a small launcher of your own — this README does not assume Windows
+resolves an extensionless file.
+
+Both snippets download the `github_download.py` file that sits at the root of
+the `v0.2.0` tag, not a built artifact or a release attachment.
+
+**The URL is pinned to a release.** Change `v0.2.0` in the URL to a newer tag
+to upgrade; the [releases page](https://github.com/Emasoft/github_downloader/releases)
+lists them. Do not use `main`, which changes without notice.
+
+**Check the download** (optional) — the published `v0.2.0` file has this
+SHA-256:
+
+```
+faeeea6d8ce4f1f878b1cd14b40fa359877ba4c2a17e3bbca4c82b3ac90179e1
+```
+
+```bash
+shasum -a 256 ~/.local/bin/github_download    # macOS, or: sha256sum on Linux
+```
+
+This is not a signature: it comes from the same repository as the file, so it
+catches a truncated or transit-altered download, not a compromised upstream.
+`curl -fsSL` already fails loudly on an HTTP error rather than writing an error
+page into the file.
+
+**Uninstall** — delete the file: `rm ~/.local/bin/github_download` on macOS or
+Linux, `Remove-Item "$HOME\.local\bin\github_download.py"` in PowerShell.
+
+The interpreter is whatever `python3` your system resolves — this route installs
+no interpreter and no packages. I ran a full export (folder + ZIP + a resolved
+symlink) under CPython 3.9, 3.10, 3.11, 3.12, 3.13 and 3.14, and each exited 0
+with identical output. That is a manual check, not CI: only 3.13.18, the
+interpreter `.python-version` pins and `requires-python` allows, is covered by
+the test suite and the CI matrix, so treat 3.9–3.12 and 3.14 as working but
+untested by the project.
 
 ## Quick start
 
@@ -50,7 +134,10 @@ This creates `my-package-download/src/my-package/` and `my-package-download.zip`
 ## Requirements
 
 - **[uv](https://docs.astral.sh/uv/)** and the pinned **Python 3.13.18**
-  (`.python-version`). `uv` installs the interpreter on demand.
+  (`.python-version`). `uv` installs the interpreter on demand. Both are needed
+  only for the checkout workflow — the
+  [command-line install](#install-as-a-command) runs on the Python your system
+  already has.
 - **Git** on `PATH`, able to make partial and shallow clones. The project is
   tested with Git 2.56.1; older versions are not verified.
 - **Git LFS** on `PATH` only when a selected file or referenced target uses
