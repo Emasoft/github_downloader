@@ -312,7 +312,10 @@ class LineEndingTests(unittest.TestCase):
             )
             for name, payload in payloads.items():
                 with self.subTest(name=name):
-                    self.assertEqual((destination / name).read_bytes(), payload)
+                    exported = destination / name
+                    self.assertEqual(exported.read_bytes(), payload)
+                    # The export stamps each file with its commit's time.
+                    self.assertEqual(int(exported.stat().st_mtime), 1700000000)
             self.assertEqual(
                 line_endings,
                 {
@@ -432,6 +435,7 @@ class AtomicWriteTests(unittest.TestCase):
         repository.cache = Path("/repo")
         repository.environment = {}
         repository.filters = {"broken.txt": "unspecified"}
+        repository.commit_time.return_value = 1700000000
         repository.read.side_effect = OSError("disk on fire")
 
         node = mock.Mock()
@@ -461,11 +465,22 @@ class AtomicWriteTests(unittest.TestCase):
                 printed,
             )
 
-    def test_mode_reported_matches_what_was_given(self):
+    def test_the_mode_is_applied_before_the_rename(self):
         with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / "plain.txt"
-            subject.create_file_atomically(target, 0o644, lambda out: out.write(b"x"))
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            target = Path(temporary) / "run.sh"
+            published = []
+            original_replace = os.replace
+
+            def observe(source, destination):
+                published.append(stat.S_IMODE(Path(source).stat().st_mode))
+                return original_replace(source, destination)
+
+            with mock.patch.object(subject.os, "replace", observe):
+                subject.create_file_atomically(
+                    target, 0o755, lambda out: out.write(b"x")
+                )
+            self.assertEqual(published, [0o755])
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
 
 
 if __name__ == "__main__":

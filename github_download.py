@@ -812,6 +812,8 @@ def write_export(
                         output=output,
                         environment=repository.environment,
                     )
+
+                create_file_atomically(target, permissions, fill)
             if commit_times.get(repository) is not None:
                 export_epoch = commit_times[repository]
                 os.utime(target, (export_epoch, export_epoch))
@@ -879,7 +881,12 @@ def create_file_atomically(target, permissions, fill):
     )
     temporary = Path(temporary_name)
     try:
-        output = os.fdopen(descriptor, "wb")
+        try:
+            output = os.fdopen(descriptor, "wb")
+        except BaseException:
+            # fdopen never took ownership, so the descriptor is still ours.
+            os.close(descriptor)
+            raise
         try:
             fill(output)
             output.flush()
@@ -889,9 +896,13 @@ def create_file_atomically(target, permissions, fill):
         finally:
             output.close()
         os.chmod(temporary, permissions)
+        # From here the temporary file is complete, so cleanup must not run:
+        # a failed publish must not delete a name it may already own.
         os.replace(temporary, target)
+        temporary = None
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         raise
 
 
