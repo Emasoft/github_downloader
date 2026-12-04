@@ -15,6 +15,7 @@ default. The script is standalone and uses only Python's standard library.
 - [Download a folder](#download-a-folder)
 - [ZIP choices](#zip-choices)
 - [Additional examples](#additional-examples)
+- [Use cases](#use-cases)
 - [How references are handled](#how-references-are-handled)
 - [When a complete export is impossible](#when-a-complete-export-is-impossible)
 - [Exit codes](#exit-codes)
@@ -175,9 +176,9 @@ usage: github_download.py [options] URL PATH [PATH ...]
 | --- | --- |
 | `URL` | Clone URL of the repository, HTTPS or SSH. |
 | `PATH ...` | One or more literal repository-relative files or folders. `.` selects the repository root. Required unless `--setup-git` is used. |
-| `-o`, `--output DIR` | Destination folder, which must not exist yet. Default `github-download`; the ZIP is `DIR.zip`. |
-| `-b`, `--branch REF` | Branch or tag to read. When omitted, the repository's default branch is used. |
-| `--use-gh` | Use `gh` as the HTTPS credential helper for `github.com` in this download. Needed only for a private repository when `gh` is your credential source. |
+| `-o`, `--output DIR` | Destination folder, which must not exist yet; missing parent folders are created. Default `github-download`; the ZIP is `DIR.zip`. |
+| `-b`, `--branch REF` | Branch or tag to read. When omitted, the repository's default branch is used. A tag exports the content recorded at that tag, not the current tip of the branch it may point to. |
+| `--use-gh` | Use `gh` as the HTTPS credential helper for `github.com` in this download. Needed only for a private repository when `gh` is your credential source. Requires `gh` on `PATH` and an `https://github.com` URL without embedded credentials; any other URL is rejected. |
 | `--no-zip` | Keep the folder, create no ZIP. |
 | `--zip-only` | Keep only the verified ZIP. Overrides `--no-zip` in either order. |
 | `--setup-git` | Run GitHub login and Git credential setup. Must be used alone. |
@@ -236,6 +237,28 @@ temporary disk space for the exported folder and the ZIP at the same time.
 Git caches are removed before ZIP creation.
 
 ## Additional examples
+
+### Use cases
+
+Each example names what you get back, so you can spot the one that matches
+your job. `REPO` stands for the clone URL,
+`https://github.com/OWNER/REPOSITORY.git`.
+
+| You want | Command | Result |
+| --- | --- | --- |
+| One library folder as plain files | `github_download.py REPO src/my-package` | `github-download/src/my-package/` and `github-download.zip` |
+| The same folder under your own name | `github_download.py REPO src/my-package -o pkg` | `pkg/src/my-package/` and `pkg.zip` |
+| Download only, no ZIP | `github_download.py REPO src/my-package --no-zip` | `github-download/` only |
+| A ZIP to move elsewhere, no folder left | `github_download.py REPO . --zip-only` | `github-download.zip` only |
+| A frozen release | `github_download.py REPO . --branch v1.0.0 -o release` | tag `v1.0.0` content, folder and ZIP |
+| Several paths in one pass | `github_download.py REPO src/app tests docs -o bundle` | one tree holding all three |
+| A file that starts with a dash | `github_download.py --no-zip -- REPO .env.example -draft.txt` | after `--` both are literal paths |
+| A private repository | `github_download.py REPO src/app --use-gh` | exported through the `gh` helper |
+| First-time credential setup | `github_download.py --setup-git` | Git configured; no download |
+
+After the first download, `command -v github_download` tells you whether the
+[command-line install](#install-as-a-command) put the bare name on `PATH`; in
+a checkout, prefix every line above with `uv run --locked python `.
 
 Download one folder and keep only its ZIP:
 

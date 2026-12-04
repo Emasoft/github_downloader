@@ -366,6 +366,7 @@ class CommandLineTests(unittest.TestCase):
             subject.main(["--help"])
         self.assertEqual(result.exception.code, 0)
         text = output.getvalue()
+        flat = " ".join(text.split())
         for option in (
             "--output",
             "--branch",
@@ -377,14 +378,17 @@ class CommandLineTests(unittest.TestCase):
         ):
             definitions = re.findall(rf"(?m)^  (-\w, )?{re.escape(option)}\b", text)
             self.assertEqual(len(definitions), 1, option)
-        self.assertIn("(default: github-download)", text)
-        # Compare with runs of whitespace collapsed: argparse re-wraps the
-        # option helps at the caller's terminal width.
-        self.assertIn("repository default branch when omitted", " ".join(text.split()))
-        self.assertIn("130", text)
-        # Raw description keeps the pre-wrapped epilog intact at any width;
-        # argparse's default formatter would re-wrap it mid-token.
-        self.assertIn("\n  130  interrupted with Ctrl-C.", text)
+        # Whitespace-collapsed assertions: argparse re-wraps the option helps
+        # and the fixed-width epilog still breaks inside a phrase, so the
+        # rendered line break falls wherever the terminal width puts it.
+        self.assertIn("(default: github-download)", flat)
+        self.assertIn("repository default branch when omitted", flat)
+        self.assertIn("Missing parent folders of --output are created", flat)
+        self.assertIn("an existing DIR.zip is ignored", flat)
+        self.assertIn("git-lfs is needed only when the selected content uses LFS", flat)
+        self.assertIn("URL is rejected", flat)
+        self.assertIn("advisory reminder to run --setup-git", flat)
+        self.assertIn("130 interrupted with Ctrl-C.", flat)
 
     def test_normal_mode_prints_advisory_and_continues(self):
         statuses = [

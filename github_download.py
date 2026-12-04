@@ -732,27 +732,55 @@ def main(argv=None):
         ),
         epilog=(
             "examples:\n"
-            "  %(prog)s https://github.com/OWNER/REPOSITORY.git src/my-package\n"
-            "  %(prog)s https://github.com/OWNER/REPOSITORY.git . --branch v1.0.0\n"
-            "  %(prog)s https://github.com/OWNER/REPOSITORY.git docs --zip-only\n"
-            "  %(prog)s --setup-git\n"
+            "  REPO below stands for a clone URL such as\n"
+            "  https://github.com/OWNER/REPOSITORY.git\n"
+            "\n"
+            "  One folder, keeping the folder and its ZIP:\n"
+            "    %(prog)s REPO src/my-package\n"
+            "\n"
+            "  The whole repository at a tag, with a named output:\n"
+            "    %(prog)s REPO . --branch v1.0.0 --output release-1.0\n"
+            "\n"
+            "  Several paths at once, keeping only the ZIP:\n"
+            "    %(prog)s REPO src/my-package shared/examples README.md --zip-only\n"
+            "\n"
+            "  A private repository through the gh credential helper:\n"
+            "    %(prog)s REPO src/my-package --use-gh\n"
+            "\n"
+            "  A selected path that starts with a dash:\n"
+            "    %(prog)s --output dotted --no-zip -- REPO .secret-file\n"
+            "\n"
+            "  One-time GitHub credential setup:\n"
+            "    %(prog)s --setup-git\n"
             "\n"
             "paths:\n"
             "  Paths are literal and relative to the repository root; '.' selects the\n"
-            "  whole root. Quote paths containing spaces or shell pattern characters.\n"
-            "  If a path starts with '-', put every option first, then '--', then the\n"
-            "  URL and the paths.\n"
+            "  whole root. Quote paths containing spaces or shell pattern characters,\n"
+            "  for example \"docs/Release notes.md\". If a path starts with '-', put\n"
+            "  every option first, then '--', then the URL and the paths.\n"
             "\n"
             "destination:\n"
-            "  An existing destination folder, file, symlink or ZIP is never\n"
-            "  overwritten. The download fails and names the occupied path, so pass a\n"
-            "  fresh --output or remove the previous result first.\n"
+            "  An existing destination folder, file or symlink is never overwritten,\n"
+            "  and neither is an existing ZIP when one will be written. The download\n"
+            "  fails and names the occupied path, so pass a fresh --output or remove\n"
+            "  the previous result first. Missing parent folders of --output are\n"
+            "  created. With --no-zip no ZIP is written, so an existing DIR.zip is\n"
+            "  ignored.\n"
+            "\n"
+            "requirements:\n"
+            "  Git on PATH, and network access to the repository. gh is needed only\n"
+            "  for --use-gh and --setup-git. git-lfs is needed only when the selected\n"
+            "  content uses LFS; without it that download fails.\n"
+            "\n"
+            "  Each download first checks GitHub CLI login and Git's credential-helper\n"
+            "  configuration. A missing or unverifiable setup prints an advisory\n"
+            "  reminder to run --setup-git and then continues anyway.\n"
             "\n"
             "exit codes:\n"
             "  0    success.\n"
             "  1    failure: Git error, unresolvable content, unsupported filename,\n"
-            "       occupied destination, or a ZIP that failed verification.\n"
-            "       The diagnostic is on stderr.\n"
+            "       missing git-lfs, occupied destination, or a ZIP that failed\n"
+            "       verification. The diagnostic is on stderr.\n"
             "  2    invalid command line.\n"
             "  130  interrupted with Ctrl-C."
         ),
@@ -785,22 +813,28 @@ def main(argv=None):
         default="github-download",
         metavar="DIR",
         help=(
-            "Destination folder, which must not exist yet; the ZIP is DIR.zip "
-            "(default: %(default)s)"
+            "Destination folder, which must not exist yet; its parent folders are "
+            "created, and the ZIP is DIR.zip (default: %(default)s)"
         ),
     )
     download.add_argument(
         "-b",
         "--branch",
         metavar="REF",
-        help="Branch or tag to read; the repository default branch when omitted",
+        help=(
+            "Branch or tag to read; the repository default branch when omitted. "
+            "A tag exports the content recorded at that tag, not the current tip "
+            "of the branch it may point to"
+        ),
     )
     download.add_argument(
         "--use-gh",
         action="store_true",
         help=(
             "Use gh as the HTTPS credential helper for github.com in this download; "
-            "needed only for private repositories when gh is your credential source"
+            "needed only for private repositories when gh is your credential source. "
+            "Requires gh on PATH and an https://github.com URL without embedded "
+            "credentials; any other URL is rejected"
         ),
     )
     archive = parser.add_argument_group(
@@ -812,7 +846,10 @@ def main(argv=None):
     archive.add_argument(
         "--zip-only",
         action="store_true",
-        help="Keep only the verified ZIP; overrides --no-zip in either order",
+        help=(
+            "Keep only the ZIP; the folder is removed only after the ZIP verifies. "
+            "Overrides --no-zip in either order"
+        ),
     )
     setup = parser.add_argument_group(
         "GitHub setup", "Configure Git credentials once; not a download."
