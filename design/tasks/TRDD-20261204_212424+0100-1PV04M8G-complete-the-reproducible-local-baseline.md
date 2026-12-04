@@ -4,7 +4,7 @@ title: Complete the reproducible local baseline
 column: backburner
 status: tasked
 created: 2026-12-04T21:24:24+0100
-updated: 2026-12-04T21:55:18+0100
+updated: 2026-12-04T22:14:35+0100
 current-owner: main-agent@github-downloader
 created-by: main-agent@github-downloader
 task-type: infra
@@ -28,6 +28,7 @@ NEXT ACTION: Reconcile both detector findings using the pinned scanner, then rem
 
 Keep hook probes in isolated scratch repositories. Do not rely on commit-msg staging to change the current commit.
 Latest preflight: the named nonempty index passed the pathlib gate. The installed secret detector reported two content findings and stopped the main preflight before UBS. The automatic version and changelog transaction is not verified. Resolve the findings without suppressions, then restage the candidate and rerun all checks; do not make a separate ungated commit for these cards.
+- 2026-12-04: repo-local commit gates are NOT enforced by any git hook. The machine's global core.hooksPath runs only a secrets-shield hook; the repo ships no .githooks/. Gates run by hand; only the pathlib gate runs in CI. A repo-local installer is still needed.
 
 ## Approval log
 
