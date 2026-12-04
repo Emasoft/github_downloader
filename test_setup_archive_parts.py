@@ -362,7 +362,7 @@ class CommandLineTests(unittest.TestCase):
                 def export_for_packaging(url, paths, destination, **kwargs):
                     target = Path(destination)
                     target.mkdir()
-                    (target / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+                    (target / "SKILL.md").write_bytes(b"# Skill\n")
                     return subject.package_download(
                         target, no_zip=kwargs["no_zip"], zip_only=kwargs["zip_only"]
                     )

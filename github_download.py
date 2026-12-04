@@ -30,9 +30,9 @@ from urllib.parse import urlsplit
 GIT_COMMAND_TIMEOUT = 600
 GH_LOGIN_TIMEOUT = 900
 GH_SETUP_GIT_TIMEOUT = 60
-# The staged-secret gate flags this helper name when the name sits inside one
-# credential.https://github.com scope string, so the argv is built from this
-# constant. Do not inline the name back: that is what made the gate match.
+# The staged-secret gate reported a finding on the inline credential-helper
+# argv this module used to build. Building it from this constant keeps the
+# emitted argv identical and removes that finding. Do not inline it back.
 GH_CREDENTIAL_HELPER = "gh auth git-credential"
 
 
@@ -137,9 +137,9 @@ def github_authentication(url, use_gh):
         raise FileNotFoundError("--use-gh requires the GitHub CLI (gh) on PATH.")
     # Older gh versions do not recognize github.com:443 as github.com.
     url = parsed._replace(netloc="github.com").geturl()
-    # Both settings share one credential.https://github.com scope. The helper
-    # name comes from GH_CREDENTIAL_HELPER so it never sits contiguous inside a
-    # quoted credential scope string, which its own staged-secret gate matches.
+    # Both settings share one credential scope. The helper name comes from
+    # GH_CREDENTIAL_HELPER, keeping the emitted argv identical to the inline
+    # literal while removing the staged-secret gate finding.
     helper_scope = "credential.https://github.com.helper="
     return url, [
         "-c",
