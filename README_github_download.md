@@ -1,15 +1,30 @@
-# Complete Git folder downloader
+# GitHub Downloader — full usage guide
 
 `github_download.py` exports selected paths from a Git repository as complete,
 ordinary files and folders. It resolves symlinks, downloads nested submodules
 at their recorded commits, hydrates Git LFS pointers, and creates a ZIP by
 default. The script is standalone and uses only Python's standard library.
 
+## Contents
+
+- [Requirements](#requirements)
+- [Platform compatibility](#platform-compatibility)
+- [GitHub setup](#github-setup)
+- [Download a folder](#download-a-folder)
+- [ZIP choices](#zip-choices)
+- [Additional examples](#additional-examples)
+- [How references are handled](#how-references-are-handled)
+- [When a complete export is impossible](#when-a-complete-export-is-impossible)
+- [Exit codes](#exit-codes)
+- [Validation](#validation)
+- [Reference documentation](#reference-documentation)
+
 ## Requirements
 
-- Python 3.9 or later. This copy was run with Python 3.12.16 and 3.13.5.
-- A modern Git installation supporting partial and shallow clones. This copy
-  was run with Git 2.56.1.
+- Python 3.13.18, the version pinned in `.python-version`. Every command below
+  runs through `uv run --locked`, which fetches that interpreter when needed.
+- A Git installation supporting partial and shallow clones (Git 2.30 or later).
+  Tested with Git 2.56.1.
 - GitHub CLI (`gh`) for `--setup-git` or `--use-gh`. Tested with gh 2.46.0.
 - Git LFS (`git-lfs`) if a selected file or a referenced target uses LFS.
   Tested with Git LFS 3.6.1. Direct LFS downloads do not require a separate
@@ -17,23 +32,21 @@ default. The script is standalone and uses only Python's standard library.
 
 ## Platform compatibility
 
-The standalone script targets modern Windows, macOS, and Linux. It was tested
-natively on Linux with Python 3.12.16 and 3.13.5. Native Windows and macOS
-execution remains unverified; platform-specific behavior has been reviewed
-and exercised through focused regression tests where possible.
+The script targets modern Windows, macOS, and Linux. The CI matrix runs the
+offline suites natively on `ubuntu-latest`, `windows-latest` and
+`macos-latest` for every push. The integration suites that need POSIX
+symlinks and POSIX filenames run only on Linux.
 
-On Windows, run the script from PowerShell or Command Prompt with the Python
-launcher, for example:
+The examples below are POSIX shell. On Windows, run them from PowerShell or
+Command Prompt with the same `uv run --locked` prefix:
 
 ```powershell
-py -3 github_download.py --setup-git
-py -3 github_download.py https://github.com/OWNER/REPOSITORY.git skills/my-skill --output skill-download
+uv run --locked python github_download.py --setup-git
+uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package --output package-download
 ```
 
-If your Python installation exposes only `python`, use that command instead.
-On macOS and Linux, the `python3` examples below apply. The setup reminder uses
-the currently running Python interpreter rather than assuming a `python3`
-command exists.
+The setup reminder uses the currently running Python interpreter rather than
+assuming a `python`, `python3` or `py` command exists.
 
 Git, gh when requested, and Git LFS when needed must be installed and visible
 on PATH. Windows symlink creation privileges are not required: the exporter
@@ -57,7 +70,7 @@ restrictions, because the export is assembled as a folder first.
 Run once:
 
 ```bash
-python3 github_download.py --setup-git
+uv run --locked python github_download.py --setup-git
 ```
 
 This executes, in order, with interactive terminal input enabled:
@@ -78,20 +91,20 @@ download. The check is advisory: missing gh, timeouts, an unavailable API, or
 an equivalent custom authentication helper do not themselves block the
 download. This checks current state, not the historical execution of commands.
 
-## Download a skill folder
+## Download a folder
 
 ```bash
-python3 github_download.py \
+uv run --locked python github_download.py \
   https://github.com/OWNER/REPOSITORY.git \
-  skills/my-skill \
-  --output my-skill-download
+  src/my-package \
+  --output package-download
 ```
 
 The output preserves repository-relative paths:
 
-- Folder: `my-skill-download/skills/my-skill/`
-- Archive: `my-skill-download.zip`
-- Archive root directory: `my-skill-download/`
+- Folder: `package-download/src/my-package/`
+- Archive: `package-download.zip`
+- Archive root directory: `package-download/`
 
 The archive and directory contain actual referenced content. They do not
 contain Git working-copy administration directories. `.gitignore`,
@@ -108,17 +121,17 @@ source files and are included when they lie inside the selected content.
 | `--no-zip --zip-only` | Same as `--zip-only`. |
 | `--zip-only --no-zip` | Same as `--zip-only`. |
 
-The ZIP is named by appending `.zip` to the destination directory name. Existing
-destination directories, files, symlinks, or ZIP files are never deliberately
-overwritten. An existing ZIP is irrelevant when `--no-zip` is used without
-`--zip-only`.
+The ZIP is named by appending `.zip` to the destination directory name. An
+existing destination directory, file, symlink or ZIP is never overwritten: the
+download fails and names the occupied path. An existing ZIP is irrelevant when
+`--no-zip` is used without `--zip-only`.
 
 ZIP verification checks its entire member list and every member's CRC. The
 folder is removed only after verification and successful archive publication.
 If ZIP creation or verification fails, the completed folder remains available.
-The archive stores Git executable permission bits on every host and includes hidden files and
-directories. Whether an extraction utility restores those permission bits is
-up to that utility.
+The archive stores Git executable permission bits on every host and includes
+hidden files and directories. Whether an extraction utility restores those
+permission bits is up to that utility.
 
 `--zip-only` reduces the final retained files. Creating a ZIP still needs
 temporary disk space for the exported folder and the ZIP at the same time.
@@ -129,30 +142,30 @@ Git caches are removed before ZIP creation.
 Download one folder and keep only its ZIP:
 
 ```bash
-python3 github_download.py https://github.com/OWNER/REPOSITORY.git \
-  skills/my-skill --output my-skill-download --zip-only
+uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
+  src/my-package --output package-download --zip-only
 ```
 
 Keep the folder without a ZIP:
 
 ```bash
-python3 github_download.py https://github.com/OWNER/REPOSITORY.git \
-  skills/my-skill --output my-skill-download --no-zip
+uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
+  src/my-package --output package-download --no-zip
 ```
 
 Select several paths and a specific branch or tag:
 
 ```bash
-python3 github_download.py https://github.com/OWNER/REPOSITORY.git \
-  skills/my-skill shared/examples README.md \
+uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
+  src/my-package shared/examples README.md \
   --branch release-1.0 --output release-download
 ```
 
 Select gh's credential helper only for this run:
 
 ```bash
-python3 github_download.py https://github.com/OWNER/REPOSITORY.git \
-  skills/my-skill --output my-skill-download --use-gh
+uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
+  src/my-package --output package-download --use-gh
 ```
 
 After `--setup-git`, normal Git commands already use the configured helper;
@@ -163,15 +176,25 @@ fetches and LFS requests; other hosts or SSH submodule URLs may require their
 own normal credentials.
 
 Use `.` as the selected path to export the repository root. Use `--` before
-the URL and paths if a literal requested filename starts with a dash:
+the URL and paths when a literal requested path starts with a dash:
 
 ```bash
-python3 github_download.py --output selected-files --no-zip -- \
-  https://github.com/OWNER/REPOSITORY.git --setup-git
+uv run --locked python github_download.py --output selected-files --no-zip -- \
+  https://github.com/OWNER/REPOSITORY.git -strange-file.txt
 ```
 
-In that last example, `--setup-git` after `--` is an ordinary repository
-filename, not the setup command.
+Here `-strange-file.txt` after `--` is an ordinary repository path, not an
+option. `--setup-git` must always be used alone, and it cannot appear after
+`--`.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Failure: a Git command failed, referenced content could not be resolved, a filename is unsupported by the destination filesystem, the destination is occupied, or the ZIP failed verification. The diagnostic is on stderr. |
+| `2` | Argument error: unknown option, `--setup-git` combined with other arguments, or a missing URL. Printed by the argument parser, not by a failed download. |
+| `130` | Interrupted with Ctrl-C. |
 
 ## How references are handled
 
@@ -254,19 +277,24 @@ exit code 130; ordinary errors return 1; argument errors return 2.
 
 The included tests use temporary local repositories and synthetic credentials.
 They do not require a real GitHub account or change real authentication
-configuration. The live browser login flow and GitHub's network service were
-not exercised. Tests were executed on Linux; Windows-specific validation was
-tested with explicit inputs, but no native Windows run was available.
+configuration. The live browser login flow and GitHub's network service are
+not exercised by any suite.
 
-Run the five suites with:
+Run all suites with:
 
 ```bash
-python3 run_tests.py
+uv run --locked python run_tests.py
 ```
 
-The runner writes `TEST_RESULTS.txt`. The supplied test fixtures exercise
-POSIX symlinks and filenames, so run the complete integration suite on Linux
-or another compatible POSIX system with Git, gh, and Git LFS installed.
+The runner writes `TEST_RESULTS.txt`. Two groups exist:
+
+- **Portable suites** (`test_platform_compatibility`,
+  `test_setup_archive_parts`, `tests/test_secret_gate`) run offline on
+  Windows, macOS and Linux and are what CI executes on all three.
+- **Integration suites** (`test_github_download`,
+  `resolver_checks/test_resolved_download`, `lfs_checks/test_lfs_candidate`)
+  use POSIX symlinks and POSIX filenames. Run them on Linux or another
+  compatible POSIX system with Git, `gh` and Git LFS installed.
 
 Coverage includes a 36-file reference-heavy export, older nested submodule
 pins, symlink traversal semantics, LFS and extension hydration, custom LFS
@@ -276,6 +304,8 @@ protection, and explicit failures for unavailable content.
 
 ## Reference documentation
 
+- Project repository: https://github.com/Emasoft/github_downloader
+- Issue tracker: https://github.com/Emasoft/github_downloader/issues
 - Git submodules: https://git-scm.com/docs/git-submodule
 - Git object inspection: https://git-scm.com/docs/git-cat-file
 - GitHub CLI setup: https://cli.github.com/manual/gh_auth_setup-git

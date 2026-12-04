@@ -6,11 +6,15 @@ Keep changes focused. Explain why the change is needed, and update the [usage gu
 
 From the project directory, run `uv sync --locked`. Use Ruff to check files you change, for example `uv run --locked ruff check github_download.py`.
 
-Run the relevant test file individually, for example `uv run --locked python test_platform_compatibility.py`. The offline test files are:
+Run the relevant test file individually, for example `uv run --locked python test_platform_compatibility.py`. The portable suites, which CI runs on Windows, macOS and Linux, are:
+
+- `test_platform_compatibility.py`
+- `test_setup_archive_parts.py`
+- `tests/test_secret_gate.py`
+
+The integration suites use POSIX symlinks and POSIX filenames, so run them on Linux or another compatible POSIX system:
 
 - `test_github_download.py`
-- `test_setup_archive_parts.py`
-- `test_platform_compatibility.py`
 - `resolver_checks/test_resolved_download.py`
 - `lfs_checks/test_lfs_candidate.py`
 
@@ -22,10 +26,10 @@ Never commit credentials, tokens, private URLs, or local secret files such as `.
 
 The repository has four commit gates:
 
-- `python scripts/secret_gate.py check` - the secrets gate
-- `python scripts/pathlib_gate.py check` - the pathlib usage gate
+- `uv run --locked python scripts/secret_gate.py check` - the secrets gate
+- `uv run --locked python scripts/pathlib_gate.py check` - the pathlib usage gate
 - `ubs --staged --fail-on-warning` - the Ultimate Bug Scanner on the staged change
-- `python scripts/version_gate.py` - the version and changelog gate
+- `uv run --locked python scripts/version_gate.py` - the version and changelog gate
 
 None of these gates is installed by a repository-local hook. The repository ships no `.githooks/` directory and no installer script. What git actually runs on a machine is the path configured in that machine's `core.hooksPath` (check it with `git config --get core.hooksPath`); when it is set, that path may point at unrelated tooling, and a fresh clone with no `core.hooksPath` runs only `.git/hooks` samples, none of which are active.
 
