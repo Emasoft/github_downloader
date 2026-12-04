@@ -16,6 +16,23 @@ from unittest import mock
 import github_download as subject
 
 
+def _declared_version():
+    """Return project.version from pyproject.toml, scoped to the [project] table.
+
+    Reading it here rather than importing a build backend keeps the check
+    honest: the value comes from the file, not from a constant that could
+    drift alongside the code it is meant to guard.
+    """
+    text = (Path(__file__).resolve().parent / "pyproject.toml").read_text("utf-8")
+    project = re.search(r"(?ms)^\[project\]\n(.*?)(?=^\[|\Z)", text)
+    if project is None:
+        raise AssertionError("pyproject.toml has no [project] table")
+    declared = re.search(r'(?m)^version = "([^"]+)"$', project.group(1))
+    if declared is None:
+        raise AssertionError("[project] declares no version")
+    return declared.group(1)
+
+
 class SetupTests(unittest.TestCase):
     def test_setup_runs_exact_commands_in_order(self):
         with (
@@ -326,12 +343,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_program_version_matches_pyproject(self):
         """The --version string must track project.version, which nothing else checks."""
-        text = (Path(__file__).resolve().parent / "pyproject.toml").read_text("utf-8")
-        project = re.search(r"(?ms)^\[project\]\n(.*?)(?=^\[|\Z)", text)
-        self.assertIsNotNone(project, "pyproject.toml has no [project] table")
-        declared = re.search(r'(?m)^version = "([^"]+)"$', project.group(1))
-        self.assertIsNotNone(declared, "[project] declares no version")
-        self.assertEqual(subject.PROGRAM_VERSION, declared.group(1))
+        self.assertEqual(subject.PROGRAM_VERSION, _declared_version())
 
     def test_version_prints_version_and_exits_zero(self):
         output = io.StringIO()
@@ -341,7 +353,9 @@ class CommandLineTests(unittest.TestCase):
         ):
             subject.main(["--version"])
         self.assertEqual(result.exception.code, 0)
-        self.assertIn("0.1.0", output.getvalue())
+        # Compared against pyproject rather than PROGRAM_VERSION: matching the
+        # constant would pass even if --version printed nothing at all.
+        self.assertIn(_declared_version(), output.getvalue())
 
     def test_help_lists_every_option_once_and_states_the_defaults(self):
         output = io.StringIO()

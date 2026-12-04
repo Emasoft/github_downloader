@@ -32,7 +32,7 @@ makes them one distribution) gets an unrelated package, upstream
 `pippidis/github_downloader` version 0.1.0. `github-download` is a separate
 unrelated tool, version 0.0.1. Do not install either expecting this tool.
 
-Version here: `0.1.0`, with changes recorded in [CHANGELOG.md](CHANGELOG.md).
+Version here: `0.2.0`, with changes recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
