@@ -4,7 +4,7 @@ title: Preserve ZIP destinations on failed publication
 column: todo
 status: tasked
 created: 2026-12-05T08:16:34+0100
-updated: 2026-12-05T08:16:34+0100
+updated: 2026-12-05T10:06:51+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: bugfix
@@ -24,3 +24,4 @@ The ZIP fallback currently reserves the destination, attempts replacement, then 
 ## Approval log
 
 - 2026-12-05T08:16:34+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+- 2026-12-05 — User selected “Authorize review (Recommended)” in AskUserQuestion, authorizing one more ZIP review round. ZIP drafts remain unstaged until review passes. UBS and release QA still apply.
