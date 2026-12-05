@@ -1,0 +1,33 @@
+---
+trdd-id: XYU4I9JU
+title: Plan releases from a published tag range with git-cliff
+column: todo
+status: tasked
+created: 2026-12-05T07:24:15+0100
+updated: 2026-12-05T07:24:15+0100
+current-owner: main-agent@github_downloader
+created-by: main-agent@github_downloader
+task-type: infra
+min-approval-requirement: none
+assignee: main-agent@github_downloader
+mandate: true
+mandated-by: none
+approved: true
+approval-judge: main-agent@github_downloader
+approval-datetime: 2026-12-05T07:24:15+0100
+---
+
+# Plan releases from a published tag range with git-cliff
+
+## Scope
+Add a release-scope planner that prepares and verifies release notes from a committed tag range with the pinned git-cliff version and repository configuration. Planning and verification do not create tags or publish releases. This does not close TRDD-A05MI7SP, which owns commit-time version and changelog preparation and hook verification.
+
+## Acceptance criteria
+- [ ] Select the latest published release tag reachable from the candidate commit. Ignore unpublished and unreachable tags; verify the selected tag resolves to an ancestor and define the first-release case explicitly. Fail closed if publication status or ancestry cannot be verified.
+- [ ] Render notes with git-cliff from the verified baseline tag (exclusive) through the exact candidate SHA (inclusive). Verify byte-for-byte parity with the committed release-notes section and the exact notes payload intended for publication; fail on a mismatch.
+- [ ] Verify the candidate ancestry, expected tag, and committed release version at the candidate SHA, not from the index or working tree. Reject wrong ancestry, stale plans, and version mismatches.
+- [ ] Do not create a release tag until required checks are green for the exact merged SHA on the release branch. A green PR head or earlier commit is not sufficient. Reverify range, notes, and version against that merged SHA and tag only that SHA.
+
+## Approval log
+
+- 2026-12-05T07:24:15+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
