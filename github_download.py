@@ -2490,11 +2490,14 @@ def _remove_verified_zip_export(
             # A rename may have completed before raising; confirm either name anew.
             recovery_error = error
         confirmed = None
+        retained_info = None
         for candidate in (retained, detached, destination):
             if candidate is None:
                 continue
             try:
-                _zip_cleanup_entry(candidate, root_identity, directory=True)
+                retained_info = _zip_cleanup_entry(
+                    candidate, root_identity, directory=True
+                )
             except BaseException:  # noqa: BLE001, S112
                 # This name is not confirmed; try the other recovery name.
                 continue
@@ -2507,6 +2510,15 @@ def _remove_verified_zip_export(
         else:
             zip_status = "Verified ZIP path (untouched)"
         try:
+            mode_status = ""
+            if retained_info is not None:
+                original_mode = stat.S_IMODE(root_identity.st_mode)
+                retained_mode = stat.S_IMODE(retained_info.st_mode)
+                if retained_mode != original_mode:
+                    mode_status = (
+                        f"Retained export root mode changed from {original_mode:#06o} "
+                        f"to {retained_mode:#06o}. "
+                    )
             print(
                 f"ZIP-only cleanup failed. {zip_status}: {archive_path}. "
                 + (
@@ -2514,6 +2526,7 @@ def _remove_verified_zip_export(
                     if confirmed
                     else "Original export identity could not be located. "
                 )
+                + mode_status
                 + (
                     f"Check cleanup directory: {private}. "
                     if private is not None
