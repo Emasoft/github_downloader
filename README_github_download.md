@@ -164,8 +164,8 @@ Everything else is the destination's decision:
 - Paths longer than the operating system's limit depend on operating-system,
   filesystem, and Git configuration. Creating a ZIP does not bypass it, because
   the export is assembled as a folder first.
-- `--output` is checked as a folder name and with its `.zip` suffix, so a name
-  that fits but whose archive name does not is refused up front.
+- `--output` is checked as a folder name. If the outer ZIP filename needs to
+  be shortened to fit, the output folder name and ZIP member names are preserved.
 
 **Line endings are never rewritten.** Git stores each blob's terminators
 verbatim and the export writes them verbatim, because files are opened in
@@ -242,24 +242,37 @@ source files and are included when they lie inside the selected content.
 
 See the [generated CLI help](README.md#usage) for ZIP options and precedence.
 
-The ZIP is named by appending `.zip` to the destination directory name. The
-output folder must not exist, and when a ZIP is requested, an occupied ZIP
-path is refused at preflight and initial publication. On filesystems without
-hard links, publication exclusively reserves the ZIP name, then replaces that
-reservation in a separate step. An existing ZIP is irrelevant when `--no-zip`
-is used without `--zip-only`.
+The requested output folder must not exist. When a ZIP is requested, the
+command tries `DIR.zip` first. On definite name conflicts, it tries
+`DIR-1.zip`, `DIR-2.zip`, and so on. If the name is too long, it shortens only the
+outer ZIP stem to fit; the output folder and ZIP member paths are unchanged. The command
+reports the actual name of the published archive. POSIX publishes the ZIP with a
+hard link or an atomic exclusive rename; Windows uses a native exclusive rename.
+Neither reserves the ZIP name and then replaces the reservation. On Windows,
+use a stable output path you control and protect from untrusted changes; the
+command does not verify its access permissions. An existing ZIP is irrelevant
+when `--no-zip` is used without `--zip-only`.
 
-ZIP verification checks the member list and CRCs for every entry. With
-`--zip-only`, folder removal starts only after verification, publication, and
-staging cleanup succeed. If one of those steps fails, use the retained folder
-or retry with a fresh `--output`. If folder removal itself fails, use the
-verified ZIP; the folder may be incomplete.
+ZIP verification checks the member list and CRCs for every entry. If ZIP
+creation, verification, or publication fails, the command keeps the completed
+requested folder and prints an error. If ZIP publication is not confirmed or ZIP
+staging cleanup fails, use the retained folder and independently verify any ZIP
+before relying on it. On POSIX, `--zip-only` starts removing the folder only
+after the verified ZIP is published and staging cleanup succeeds. If POSIX
+folder removal fails after confirmed ZIP publication, the folder at the
+reported path may contain only part of the export.
+
+On Windows, safe folder removal is unavailable. After successful ZIP
+publication and staging cleanup, `--zip-only` retains the verified ZIP and the
+folder, reports both paths, and exits with status 1. Use the default mode to
+keep both or `--no-zip` to keep only the folder.
+
 The archive stores Git executable permission bits on every host and includes
 hidden files and directories. Whether an extraction utility restores those
 permission bits is up to that utility.
 
-`--zip-only` reduces the final retained files. Creating a ZIP still needs
-temporary disk space for the exported folder and the ZIP at the same time.
+Creating a ZIP still needs temporary disk space for the exported folder and
+the ZIP at the same time.
 Git caches are removed before ZIP creation.
 
 ### Turning the checks off
@@ -383,20 +396,21 @@ not treated as submodule declarations or instructions to run project code.
 
 For supported content, the export is assembled in a temporary directory and
 published only after resolution and hydration succeed. Errors during that
-phase leave neither a completed destination nor a ZIP. If ZIP creation or
-publication fails before folder removal starts, the completed export folder
-remains. If `--zip-only` fails while removing the folder, the verified ZIP
-remains, but the folder may be incomplete. See [exit codes](#exit-codes).
+phase leave neither a completed destination nor a ZIP. If ZIP creation,
+verification, or publication fails, the command reports the error and retains
+the completed requested folder. If ZIP publication is not confirmed or ZIP
+staging cleanup fails, use the retained folder and independently verify any ZIP
+before relying on it. If POSIX folder removal fails after confirmed ZIP
+publication, the folder at the reported path may contain only part of the export.
+See [exit codes](#exit-codes).
 
 Before ZIP packaging, Ctrl-C, `SIGTERM` and `SIGHUP` all unwind the temporary
 workspace, so interruption during the export stage leaves no half-written
 content beside the destination. For ZIP-stage failures, see the guidance above.
-`SIGKILL` cannot be caught, so
-each run also sweeps workspaces whose owning process is gone before it
-starts; a workspace belonging to a live run is never touched. The one
-unavoidable gap is a kill between reserving the destination name and renaming
-the finished folder into place, which can leave an empty destination
-directory; the next run reports it as occupied rather than overwriting it.
+A hard kill (`SIGKILL`) can leave an abandoned workspace. Later runs do not
+sweep it. A kill between reserving the destination name and renaming the
+finished folder into place can also leave an empty destination directory;
+the next run reports it as occupied rather than overwriting it.
 
 ## Validation
 

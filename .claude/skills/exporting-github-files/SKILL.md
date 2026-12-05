@@ -32,8 +32,8 @@ download arguments:
 
   URL               Git repository source, e.g. an HTTPS or SSH URL or a local path
   PATH              Literal repository-relative files/folders; '.' selects the repository root
-  -o, --output DIR  Destination folder, which must not exist yet; its parent folders are created,
-                    and the ZIP is DIR.zip (default: github-download)
+  -o, --output DIR  New folder (default: github-download). Missing parents are created. The ZIP
+                    starts at DIR.zip and adds a numeric suffix on collisions.
   -b, --branch REF  Branch or tag to read; the repository default branch when omitted. A tag
                     exports the content recorded at that tag, not the current tip of the branch it
                     may point to
@@ -45,7 +45,8 @@ archive options:
   Choose what is left on disk.
 
   --no-zip          Keep the folder without creating a ZIP
-  --zip-only        Keep only the ZIP; the folder is removed only after the ZIP verifies.
+  --zip-only        Keep only the ZIP after verified publication and staging cleanup. On Windows,
+                    keeps both the ZIP and folder and exits 1; use default mode to keep both.
                     Overrides --no-zip in either order
   --no-checks       Skip export-plan filename checks and the destination-name limit. Explicitly
                     selected paths still undergo filename validation. A destination that cannot
@@ -100,16 +101,17 @@ paths and option values:
   repeating a single-value option keeps only the last value.
 
 destination:
-  The destination folder must not exist. When a ZIP is requested, an
-  occupied ZIP path is refused at preflight and initial publication.
-  Without hard links, ZIP publication reserves the name first
-  and replaces the reservation in a separate step. If ZIP creation,
-  publication or staging cleanup fails, use the retained folder or
-  retry with a fresh --output.
-  Missing parent folders are created. With --no-zip alone, an existing
-  DIR.zip is ignored; --zip-only takes precedence.
-  With checks enabled, both the folder name and the name with .zip
-  appended must fit the 255-byte limit, even if no ZIP will be written.
+  The destination folder must not exist. Missing parents are created.
+  ZIP publication tries DIR.zip, DIR-1.zip, DIR-2.zip, and so on,
+  without overwriting existing entries. Only the outer ZIP basename
+  is shortened as needed to fit the 255-byte limit; folder and member
+  names are unchanged. The actual ZIP path is reported on success.
+  POSIX uses a hard link or, if unsupported, an atomic no-replace rename.
+  Windows uses a handle-based no-replace rename; --zip-only keeps both
+  the ZIP and folder and exits 1. Use default mode to keep both.
+  If ZIP creation, publication or staging cleanup fails, use the
+  retained folder or retry with a fresh --output.
+  --no-zip alone skips ZIP publication; --zip-only takes precedence.
 
 portable filenames:
   With checks enabled, the export rejects components over 255 bytes,
@@ -131,8 +133,8 @@ requirements:
 exit codes:
   0    success.
   1    failure: Git error, unresolvable content, unsupported filename,
-       missing git-lfs, occupied destination, or a ZIP that failed
-       verification. The diagnostic is on stderr.
+       missing git-lfs, occupied destination folder, or a ZIP error.
+       The diagnostic is on stderr.
   2    invalid command line.
   130  interrupted with Ctrl-C.
 ```

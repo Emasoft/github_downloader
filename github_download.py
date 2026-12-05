@@ -9,6 +9,8 @@ library is used; Git is required, gh is optional, and LFS files require git-lfs.
 """
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import ntpath
 import os
@@ -32,6 +34,7 @@ from urllib.parse import urlsplit
 GIT_COMMAND_TIMEOUT = 600
 GH_LOGIN_TIMEOUT = 900
 GH_SETUP_GIT_TIMEOUT = 60
+MAX_DESTINATION_NAME_BYTES = 255
 # The staged-secret gate reported a finding on the inline credential-helper
 # argv this module used to build. Building it from this constant keeps the
 # emitted argv identical and removes that finding. Do not inline it back.
@@ -962,24 +965,16 @@ def detect_line_endings(data):
 
 
 def check_destination_name_limits(destination):
-    """Refuse a destination the host cannot hold, before any work starts.
-
-    The destination name is supplied by the caller, not by the repository,
-    so it skips the per-component export check entirely and today fails
-    with a bare ENAMETOOLONG after the clone. The ZIP name adds a ".zip"
-    suffix, which can push a legal name over the limit on its own.
-    """
-    for candidate in (destination.name, destination.name + ".zip"):
-        encoded = os.fsencode(candidate)
-        if len(encoded) > 255:
-            raise ValueError(
-                f"Destination name exceeds the 255-byte limit of the destination "
-                f"filesystem ({len(encoded)} bytes): {candidate!r}"
-            )
-        if any(ord(character) < 32 for character in candidate):
-            raise ValueError(
-                f"Destination name contains a control character: {candidate!r}"
-            )
+    """Validate the requested folder; the outer ZIP basename has its own budget."""
+    name = destination.name
+    encoded = os.fsencode(name)
+    if len(encoded) > MAX_DESTINATION_NAME_BYTES:
+        raise ValueError(
+            f"Destination name exceeds the {MAX_DESTINATION_NAME_BYTES}-byte limit "
+            f"of the destination filesystem ({len(encoded)} bytes): {name!r}"
+        )
+    if any(ord(character) < 32 for character in name):
+        raise ValueError(f"Destination name contains a control character: {name!r}")
 
 
 def validated_destination(destination, checks):
@@ -991,7 +986,7 @@ def validated_destination(destination, checks):
 
 
 def archive_requested(no_zip, zip_only):
-    """Share ZIP precedence between preflight and final packaging."""
+    """Share ZIP precedence between CLI example checks and packaging."""
     return zip_only or not no_zip
 
 
@@ -1014,11 +1009,6 @@ def download_repo(
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
     destination = destination.resolve()
-    archive_path = destination.with_name(destination.name + ".zip")
-    if archive_requested(no_zip, zip_only) and (
-        archive_path.exists() or archive_path.is_symlink()
-    ):
-        raise FileExistsError(f"ZIP destination already exists: {archive_path}")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(
@@ -1214,16 +1204,17 @@ def build_parser(prog=None):
         "  repeating a single-value option keeps only the last value.\n"
         "\n"
         "destination:\n"
-        "  The destination folder must not exist. When a ZIP is requested, an\n"
-        "  occupied ZIP path is refused at preflight and initial publication.\n"
-        "  Without hard links, ZIP publication reserves the name first\n"
-        "  and replaces the reservation in a separate step. If ZIP creation,\n"
-        "  publication or staging cleanup fails, use the retained folder or\n"
-        "  retry with a fresh --output.\n"
-        "  Missing parent folders are created. With --no-zip alone, an existing\n"
-        "  DIR.zip is ignored; --zip-only takes precedence.\n"
-        "  With checks enabled, both the folder name and the name with .zip\n"
-        "  appended must fit the 255-byte limit, even if no ZIP will be written.\n"
+        "  The destination folder must not exist. Missing parents are created.\n"
+        "  ZIP publication tries DIR.zip, DIR-1.zip, DIR-2.zip, and so on,\n"
+        "  without overwriting existing entries. Only the outer ZIP basename\n"
+        "  is shortened as needed to fit the 255-byte limit; folder and member\n"
+        "  names are unchanged. The actual ZIP path is reported on success.\n"
+        "  POSIX uses a hard link or, if unsupported, an atomic no-replace rename.\n"
+        "  Windows uses a handle-based no-replace rename; --zip-only keeps both\n"
+        "  the ZIP and folder and exits 1. Use default mode to keep both.\n"
+        "  If ZIP creation, publication or staging cleanup fails, use the\n"
+        "  retained folder or retry with a fresh --output.\n"
+        "  --no-zip alone skips ZIP publication; --zip-only takes precedence.\n"
         "\n"
         "portable filenames:\n"
         "  With checks enabled, the export rejects components over 255 bytes,\n"
@@ -1245,8 +1236,8 @@ def build_parser(prog=None):
         "exit codes:\n"
         "  0    success.\n"
         "  1    failure: Git error, unresolvable content, unsupported filename,\n"
-        "       missing git-lfs, occupied destination, or a ZIP that failed\n"
-        "       verification. The diagnostic is on stderr.\n"
+        "       missing git-lfs, occupied destination folder, or a ZIP error.\n"
+        "       The diagnostic is on stderr.\n"
         "  2    invalid command line.\n"
         "  130  interrupted with Ctrl-C."
     )
@@ -1276,8 +1267,8 @@ def build_parser(prog=None):
         default="github-download",
         metavar="DIR",
         help=(
-            "Destination folder, which must not exist yet; its parent folders are "
-            "created, and the ZIP is DIR.zip (default: %(default)s)"
+            "New folder (default: %(default)s). Missing parents are created. "
+            "The ZIP starts at DIR.zip and adds a numeric suffix on collisions."
         ),
     )
     download.add_argument(
@@ -1309,8 +1300,9 @@ def build_parser(prog=None):
         "--zip-only",
         action="store_true",
         help=(
-            "Keep only the ZIP; the folder is removed only after the ZIP verifies. "
-            "Overrides --no-zip in either order"
+            "Keep only the ZIP after verified publication and staging cleanup. "
+            "On Windows, keeps both the ZIP and folder and exits 1; use default "
+            "mode to keep both. Overrides --no-zip in either order"
         ),
     )
     archive.add_argument(
@@ -1599,188 +1591,961 @@ def check_github_setup(script_name=None):
     return True
 
 
-def create_zip(destination, file_modes=None):
-    """Verify a sibling ZIP and publish via a hard link or exclusive reservation.
+def _zip_candidate(destination, number):
+    suffix = f"-{number}.zip" if number else ".zip"
+    budget = MAX_DESTINATION_NAME_BYTES - len(os.fsencode(suffix))
+    stem = destination.name
+    # Trim only the outer ZIP name, in whole characters, with a fresh budget
+    # for each suffix width. The export directory and ZIP member names stay put.
+    while stem and len(os.fsencode(stem)) > budget:
+        stem = stem[:-1]
+    if not stem:
+        raise ValueError(f"No room for a ZIP basename with suffix {suffix!r}.")
+    return destination.with_name(stem + suffix)
 
-    On the fallback, replacing the reservation is a separate operation.
-    """
-    destination = Path(destination).absolute()
-    if destination.is_symlink() or not destination.is_dir():
-        raise ValueError(f"Expected a completed, ordinary directory: {destination}")
-    archive_path = destination.with_name(destination.name + ".zip")
-    if archive_path.exists() or archive_path.is_symlink():
-        raise FileExistsError(f"ZIP destination already exists: {archive_path}")
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".ghd-", suffix=".zip.tmp", dir=destination.parent
-    )
-    os.close(descriptor)
-    temporary_path = Path(temporary_name)
+def _hard_link_unsupported(error):
+    winerror = getattr(error, "winerror", None)
+    if winerror is not None:
+        # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED.
+        return winerror in (1, 50, 120)
+    # Linux link(2) reports EPERM for filesystems that forbid hard links.
+    # Only native no-replace rename may follow that refusal.
+    if sys.platform == "linux" and error.errno == errno.EPERM:
+        return True
+    # Access and I/O errors must not trigger fallback.
+    return error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+
+
+def _rename_zip_exclusive(source, target):
+    """Consume a stage only through a native no-replace rename."""
+    if sys.platform not in ("darwin", "linux"):
+        raise DownloadError(
+            f"Atomic no-replace ZIP rename is unavailable on {sys.platform}."
+        )
+
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            rename = libc.renamex_np
+            rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+            args = (os.fsencode(source), os.fsencode(target), 0x4)  # RENAME_EXCL
+        else:
+            rename = libc.renameat2
+            rename.argtypes = (
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            )
+            at_fdcwd = -100
+            args = (at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(target), 1)
+            # The final argument is RENAME_NOREPLACE.
+        rename.restype = ctypes.c_int
+    except (AttributeError, ImportError, OSError) as error:
+        raise DownloadError(
+            f"Atomic no-replace ZIP rename is unavailable: {error}"
+        ) from error
+
+    ctypes.set_errno(0)
+    if rename(*args) != 0:
+        code = ctypes.get_errno() or errno.EIO
+        raise OSError(code, os.strerror(code), source, None, target)
+
+
+def _write_zip_stream(completed, destination, file_modes):
     expected_members = []
-    replace_attempted = False
 
     def fail_walk(error):
         raise error
 
-    try:
-        compression = (
-            zipfile.ZIP_DEFLATED if zipfile.zlib is not None else zipfile.ZIP_STORED
-        )
-        with zipfile.ZipFile(
-            temporary_path,
-            "w",
-            compression=compression,
-            allowZip64=True,
-            strict_timestamps=False,
-        ) as archive:
-            for directory, directory_names, file_names in os.walk(
-                destination, followlinks=False, onerror=fail_walk
-            ):
-                current = Path(directory)
-                directory_names[:] = sorted(
-                    name for name in directory_names if name != ".git"
-                )
-                file_names = sorted(name for name in file_names if name != ".git")
-                for name in directory_names + file_names:
-                    child = current / name
-                    mode = child.lstat().st_mode
-                    if stat.S_ISLNK(mode):
-                        raise ValueError(
-                            f"An unresolved symlink remains in the export: {child}"
-                        )
-                    if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-                        raise ValueError(
-                            f"Cannot put this special file in a ZIP: {child}"
-                        )
-
-                relative_directory = (
-                    current.relative_to(destination.parent).as_posix() + "/"
-                )
-                directory_info = zipfile.ZipInfo.from_file(
-                    current, relative_directory, strict_timestamps=False
-                )
-                directory_info.create_system = 3
-                # Read the directory's own mode so the ZIP records what is on
-                # disk. Windows reports no Unix bits (its directories come back
-                # as 0o666), so a mode with no execute bit falls back to 0o755
-                # rather than producing folders that cannot be entered.
-                directory_permissions = stat.S_IMODE(Path(current).lstat().st_mode)
-                if not directory_permissions & 0o111:
-                    directory_permissions = 0o755
-                directory_info.external_attr = (
-                    (stat.S_IFDIR | directory_permissions) << 16
-                ) | 0x10
-                archive.writestr(directory_info, b"")
-                expected_members.append(relative_directory)
-                for name in file_names:
-                    child = current / name
-                    member = child.relative_to(destination.parent).as_posix()
-                    info = zipfile.ZipInfo.from_file(
-                        child, member, strict_timestamps=False
-                    )
-                    relative_file = child.relative_to(destination).as_posix()
-                    permissions = stat.S_IMODE(child.stat().st_mode)
-                    if file_modes is not None:
-                        permissions = file_modes.get(relative_file, permissions)
-                    # Preserve Git executable modes even when the host OS does
-                    # not expose Unix permission bits (notably Windows).
-                    info.create_system = 3
-                    info.external_attr = (stat.S_IFREG | permissions) << 16
-                    info.compress_type = compression
-                    with child.open("rb") as source, archive.open(info, "w") as output:
-                        shutil.copyfileobj(source, output, length=1024 * 1024)
-                    expected_members.append(member)
-
-        with temporary_path.open("r+b") as completed:
-            with zipfile.ZipFile(completed, "r") as archive:
-                if archive.namelist() != expected_members:
-                    raise OSError("ZIP verification failed: its file list changed.")
-                bad_member = archive.testzip()
-                if bad_member is not None:
-                    raise OSError(f"ZIP verification failed for {bad_member!r}.")
-            os.fsync(completed.fileno())
-            verified_stage = os.fstat(completed.fileno())
-
-        # A hard link publishes the verified archive without overwriting a
-        # concurrent file. Filesystems without hard links need a reservation
-        # followed by an atomic replacement of that newly reserved name.
-        try:
-            os.link(temporary_path, archive_path)
-        except FileExistsError:
-            raise
-        except OSError:
-            reservation = os.open(
-                archive_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    compression = (
+        zipfile.ZIP_DEFLATED if zipfile.zlib is not None else zipfile.ZIP_STORED
+    )
+    with zipfile.ZipFile(
+        completed,
+        "w",
+        compression=compression,
+        allowZip64=True,
+        strict_timestamps=False,
+    ) as archive:
+        for directory, directory_names, file_names in os.walk(
+            destination, followlinks=False, onerror=fail_walk
+        ):
+            current = Path(directory)
+            directory_names[:] = sorted(
+                name for name in directory_names if name != ".git"
             )
-            try:
-                os.close(reservation)
-                replace_attempted = True
-                temporary_path.replace(archive_path)
-                temporary_path = None
-            except BaseException:
-                # The destination may no longer be our reservation.
-                try:
-                    print(
-                        "ZIP publication failed or was interrupted. "
-                        f"{archive_path} was left untouched by cleanup and may be empty or "
-                        f"incomplete; do not treat it as a completed ZIP. Export kept: {destination}",
-                        file=sys.stderr,
+            file_names = sorted(name for name in file_names if name != ".git")
+            for name in directory_names + file_names:
+                child = current / name
+                mode = child.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    raise ValueError(
+                        f"An unresolved symlink remains in the export: {child}"
                     )
-                except OSError:
-                    pass
-                raise
-            return archive_path
-    except BaseException:
-        if temporary_path is not None:
-            try:
-                # A rename may have succeeded before raising. Check the old
-                # name before unlinking; this is not an atomic ownership check.
-                if not replace_attempted or os.path.samestat(
-                    temporary_path.lstat(), verified_stage
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise ValueError(f"Cannot put this special file in a ZIP: {child}")
+
+            relative_directory = (
+                current.relative_to(destination.parent).as_posix() + "/"
+            )
+            directory_info = zipfile.ZipInfo.from_file(
+                current, relative_directory, strict_timestamps=False
+            )
+            directory_info.create_system = 3
+            # Read the directory's own mode so the ZIP records what is on
+            # disk. Windows reports no Unix bits (its directories come back
+            # as 0o666), so a mode with no execute bit falls back to 0o755
+            # rather than producing folders that cannot be entered.
+            directory_permissions = stat.S_IMODE(Path(current).lstat().st_mode)
+            if not directory_permissions & 0o111:
+                directory_permissions = 0o755
+            directory_info.external_attr = (
+                (stat.S_IFDIR | directory_permissions) << 16
+            ) | 0x10
+            archive.writestr(directory_info, b"")
+            expected_members.append(relative_directory)
+            for name in file_names:
+                child = current / name
+                member = child.relative_to(destination.parent).as_posix()
+                info = zipfile.ZipInfo.from_file(child, member, strict_timestamps=False)
+                relative_file = child.relative_to(destination).as_posix()
+                permissions = stat.S_IMODE(child.stat().st_mode)
+                if file_modes is not None:
+                    permissions = file_modes.get(relative_file, permissions)
+                # Preserve Git executable modes even when the host OS does
+                # not expose Unix permission bits (notably Windows).
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | permissions) << 16
+                info.compress_type = compression
+                with (
+                    child.open("rb") as source,
+                    archive.open(info, "w") as output,
                 ):
-                    temporary_path.unlink(missing_ok=True)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                expected_members.append(member)
+
+    completed.flush()
+    os.fsync(completed.fileno())
+    return expected_members
+
+
+def _verify_zip_stream(snapshot, expected_members):
+    with zipfile.ZipFile(snapshot, "r") as archive:
+        if archive.namelist() != expected_members:
+            raise OSError("ZIP verification failed: its file list changed.")
+        bad_member = archive.testzip()
+        if bad_member is not None:
+            raise OSError(f"ZIP verification failed for {bad_member!r}.")
+
+
+class _WindowsZipAPI:
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ct = ctypes
+        self.types = wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.create = kernel.CreateFileW
+        self.create.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        self.create.restype = wintypes.HANDLE
+        self.set_info = kernel.SetFileInformationByHandle
+        self.get_info = kernel.GetFileInformationByHandleEx
+        for function in (self.set_info, self.get_info):
+            function.argtypes = (
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            )
+            function.restype = wintypes.BOOL
+        self.close_handle = kernel.CloseHandle
+        self.close_handle.argtypes = (wintypes.HANDLE,)
+        self.close_handle.restype = wintypes.BOOL
+        self.get_process = kernel.GetCurrentProcess
+        self.get_process.argtypes = ()
+        self.get_process.restype = wintypes.HANDLE
+        self.duplicate_handle = kernel.DuplicateHandle
+        self.duplicate_handle.argtypes = (
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        )
+        self.duplicate_handle.restype = wintypes.BOOL
+
+    def duplicate(self, handle):
+        process = self.get_process()
+        duplicate = self.types.HANDLE()
+        duplicate_same_access = 2
+        if not self.duplicate_handle(
+            process,
+            handle,
+            process,
+            self.ct.byref(duplicate),
+            0,
+            False,
+            duplicate_same_access,
+        ):
+            raise self.ct.WinError(self.ct.get_last_error())
+        return duplicate.value
+
+    def _open(self, file, access, share, creation, flags):
+        handle = self.create(str(file), access, share, None, creation, flags, None)
+        if handle == self.ct.c_void_p(-1).value:
+            raise self.ct.WinError(self.ct.get_last_error())
+        return handle
+
+    def open_parent(self, directory):
+        # FILE_TRAVERSE, share READ|WRITE (not DELETE), OPEN_EXISTING,
+        # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+        # Include FILE_READ_ATTRIBUTES for the handle-based type check.
+        return self._open(directory, 0xA0, 3, 3, 0x02200000)
+
+    def check_parent(self, handle, directory):
+        ct = self.ct
+        # FileAttributeTagInfo has two DWORDs: FileAttributes and ReparseTag.
+        info = (self.types.DWORD * 2)()
+        if not self.get_info(handle, 9, ct.byref(info), ct.sizeof(info)):
+            raise ct.WinError(ct.get_last_error())
+        if not info[0] & stat.FILE_ATTRIBUTE_DIRECTORY or (
+            info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"Expected an ordinary ZIP output parent: {directory}")
+
+    def open_stage(self, file):
+        # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, NORMAL.
+        return self._open(file, 0xC0010000, 0, 1, 0x80)
+
+    def publish(self, handle, parent, leaf):
+        ct = self.ct
+        types = self.types
+
+        class RenameInfo(ct.Structure):
+            _fields_ = (
+                ("Flags", types.DWORD),
+                ("RootDirectory", types.HANDLE),
+                ("FileNameLength", types.DWORD),
+                ("FileName", types.WCHAR * 1),
+            )
+
+        encoded = leaf.encode("utf-16-le")
+        offset = RenameInfo.FileName.offset
+        size = max(ct.sizeof(RenameInfo), offset + len(encoded) + 2)
+        buffer = ct.create_string_buffer(size)
+        info = RenameInfo.from_buffer(buffer)
+        info.Flags = 0  # Do not replace an occupied target.
+        info.RootDirectory = parent
+        info.FileNameLength = len(encoded)  # Exclude the zero terminator.
+        ct.memmove(ct.addressof(info) + offset, encoded, len(encoded))
+        if self.set_info(handle, 3, buffer, size):
+            return True
+        code = ct.get_last_error()
+        if code in (80, 183):  # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+            return False
+        raise ct.WinError(code)
+
+    def discard(self, handle):
+        # FILE_DISPOSITION_INFO.DeleteFile is a native BOOLEAN, not Win32 BOOL.
+        delete = self.ct.c_ubyte(1)
+        if not self.set_info(handle, 4, self.ct.byref(delete), self.ct.sizeof(delete)):
+            raise self.ct.WinError(self.ct.get_last_error())
+
+    def close(self, handle):
+        if not self.close_handle(handle):
+            raise self.ct.WinError(self.ct.get_last_error())
+
+
+def _create_windows_zip(destination, file_modes):
+    import msvcrt
+    from uuid import uuid4
+
+    # The absolute CreateFileW stage open assumes a stable, user-controlled
+    # parent and ancestors. The directory handle pins the rename target, not
+    # the whole path traversal; this does not verify ancestor ACLs.
+    stage = destination.with_name(f".ghd-{uuid4().hex}.tmp")
+    target = None
+    parent = root = handle = fd = stream = None
+    uncertain = published = failed = False
+    try:
+        api = _WindowsZipAPI()
+        parent = api.open_parent(destination.parent)
+        api.check_parent(parent, destination.parent)
+        # Pin the checked export root while the archive walks it by path.
+        root = api.open_parent(destination)
+        api.check_parent(root, destination)
+        handle = api.open_stage(stage)
+        # Keep the original native-only so disposition is safe even if the CRT
+        # accepts the duplicate but Python never receives its descriptor.
+        try:
+            duplicate = api.duplicate(handle)
+            fd = msvcrt.open_osfhandle(
+                duplicate, os.O_BINARY | os.O_RDWR | os.O_NOINHERIT
+            )
+        except BaseException as error:
+            # Even OSError can arrive asynchronously after CRT adoption.
+            # Without a recorded fd, the Python wrapper cannot prove refusal.
+            if fd is None:
+                _report_windows_zip(
+                    stage,
+                    target,
+                    destination,
+                    "CRT handoff not confirmed; duplicate may stay open until CLI exit",
+                    error,
+                )
+            raise
+        # The stream never owns the descriptor, even if construction fails.
+        stream = os.fdopen(fd, "r+b", closefd=False)
+        members = _write_zip_stream(stream, destination, file_modes)
+        _verify_zip_stream(stream, members)
+        number = 0
+        while True:
+            target = _zip_candidate(destination, number)
+            validate_output_component(target.name, windows=True)
+            uncertain = True
+            if api.publish(handle, parent, target.name):
+                published = True
+                break
+            target = None
+            uncertain = False
+            number += 1
+    except BaseException as error:
+        failed = True
+        if getattr(error, "winerror", None) in (1, 50, 87, 120):
+            _report_windows_zip(
+                stage, target, destination, "required handle operation", error
+            )
+        if uncertain or published:
+            status = "already published" if published else "publication not confirmed"
+            _report_windows_zip(
+                stage,
+                target,
+                destination,
+                f"{status}; cleanup removed neither ZIP path",
+                error,
+            )
+        else:
+            _report_windows_zip(stage, target, destination, "creation", error)
+            if handle is not None:
                 try:
-                    print(
-                        f"Could not clean ZIP staging file {temporary_path}: {cleanup_error}",
-                        file=sys.stderr,
+                    api.discard(handle)
+                except BaseException as cleanup_error:  # noqa: BLE001
+                    _report_windows_zip(
+                        stage, target, destination, "disposition", cleanup_error
                     )
-                except OSError:
-                    pass
+        raise
+    finally:
+        close_error = None
+
+        def close_resource(operation, close, *args):
+            nonlocal close_error
+            try:
+                close(*args)
+            except BaseException as error:  # noqa: BLE001
+                if close_error is None:
+                    close_error = error
+                _report_windows_zip(stage, target, destination, operation, error)
+
+        try:
+            if stream is not None:
+                status = (
+                    "published ZIP stream close" if published else "stage stream close"
+                )
+                close_resource(status, stream.close)
+        finally:
+            try:
+                if fd is not None:
+                    status = "published ZIP fd close" if published else "stage fd close"
+                    close_resource(status, os.close, fd)
+            finally:
+                try:
+                    if handle is not None:
+                        status = (
+                            "published ZIP handle close"
+                            if published
+                            else "staging handle close"
+                        )
+                        close_resource(status, api.close, handle)
+                finally:
+                    try:
+                        if root is not None:
+                            close_resource("export root handle close", api.close, root)
+                    finally:
+                        if parent is not None:
+                            close_resource("parent handle close", api.close, parent)
+        if not failed and close_error is not None:
+            raise close_error
+    return target
+
+
+def _report_windows_zip(stage, target, destination, operation, error):
+    try:
+        print(
+            f"Windows ZIP {operation} failed: {error}. "
+            f"Stage: {stage}. Final ZIP candidate: {target}. Export kept: {destination}.",
+            file=sys.stderr,
+        )
+    except BaseException:  # noqa: BLE001, S110
+        # Diagnostics must not replace the original failure.
+        pass
+
+
+def create_zip(destination, file_modes=None, *, _verified_identity=None):
+    """Verify one sibling ZIP and publish it without replacing an occupied name."""
+    destination = Path(destination).absolute()
+    if os.name == "nt":
+        return _create_windows_zip(destination, file_modes)
+
+    if destination.is_symlink() or not destination.is_dir():
+        raise ValueError(f"Expected a completed, ordinary directory: {destination}")
+
+    # Keep the stage on the destination filesystem, but out of the public
+    # sibling namespace until its contents have been verified.
+    stage_directory = Path(tempfile.mkdtemp(prefix=".ghd-", dir=destination.parent))
+    temporary_path = stage_directory / "archive.zip"
+    directory_identity = None
+    stage_identity = None
+    archive_path = None
+    stage_consumed = False
+
+    @contextlib.contextmanager
+    def open_private_stage():
+        # Request owner-only permissions at creation, preserving umask and
+        # never exposing a broader mode before verification or publication.
+        descriptor = os.open(temporary_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        try:
+            with os.fdopen(descriptor, "x+b", closefd=False) as stream:
+                yield stream
+        finally:
+            os.close(descriptor)
+
+    def check_identity(file, expected, is_expected_type):
+        actual = file.lstat()
+        if (
+            expected is None
+            or not is_expected_type(actual.st_mode)
+            or not os.path.samestat(actual, expected)
+        ):
+            raise OSError(
+                f"ZIP path identity changed or could not be established: {file}"
+            )
+
+    def check_stage():
+        check_identity(stage_directory, directory_identity, stat.S_ISDIR)
+        check_identity(temporary_path, stage_identity, stat.S_ISREG)
+
+    def clean_stage(*, missing_ok):
+        check_identity(stage_directory, directory_identity, stat.S_ISDIR)
+        try:
+            check_identity(temporary_path, stage_identity, stat.S_ISREG)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+        else:
+            if stage_consumed:
+                raise OSError(f"ZIP stage reappeared after rename: {temporary_path}")
+            temporary_path.unlink()
+        # Never recursively remove unexpected entries, or remove a replacement dir.
+        check_identity(stage_directory, directory_identity, stat.S_ISDIR)
+        stage_directory.rmdir()
+
+    def report(message):
+        try:
+            print(message, file=sys.stderr)
+        except BaseException:  # noqa: BLE001, S110
+            # Broken stderr or a second interrupt must not mask the original.
+            pass
+
+    try:
+        directory_identity = stage_directory.lstat()
+        check_identity(stage_directory, directory_identity, stat.S_ISDIR)
+        # Use the same exclusively opened stream for writing and verification.
+        with open_private_stage() as completed:
+            stage_identity = os.fstat(completed.fileno())
+            expected_members = _write_zip_stream(completed, destination, file_modes)
+            if _verified_identity is None:
+                _verify_zip_stream(completed, expected_members)
+            else:
+                # Hash and verify the same private snapshot, not the stage
+                # pathname that will later be used to publish. Close it before
+                # publication so a close error cannot leave a claimed name.
+                with tempfile.TemporaryFile(dir=stage_directory) as snapshot:
+                    completed.seek(0)
+                    shutil.copyfileobj(completed, snapshot, length=1024 * 1024)
+                    snapshot.flush()
+                    verified_digest = _hash_zip_stream(snapshot)
+                    _verify_zip_stream(snapshot, expected_members)
+            verified_identity = os.fstat(completed.fileno())
+            if not os.path.samestat(verified_identity, stage_identity):
+                raise OSError("ZIP staging file identity changed during creation.")
+
+        suffix_number = 0
+        use_rename = False
+        while True:
+            candidate = _zip_candidate(destination, suffix_number)
+            check_stage()
+            archive_path = candidate
+            if not use_rename:
+                try:
+                    os.link(temporary_path, archive_path)
+                except FileExistsError:
+                    archive_path = None
+                    suffix_number += 1
+                    continue
+                except OSError as error:
+                    if not _hard_link_unsupported(error):
+                        raise
+                    # Unsupported links do not claim a name. Recheck the
+                    # stage before trying that same name with native rename.
+                    archive_path = None
+                    use_rename = True
+                    continue
+                else:
+                    break
+            try:
+                _rename_zip_exclusive(temporary_path, archive_path)
+            except FileExistsError:
+                archive_path = None
+                suffix_number += 1
+            else:
+                stage_consumed = True
+                break
+
+        # Publication may have used a different pathname entry than the one
+        # verified above. Do not retry or remove the public path on mismatch.
+        check_identity(archive_path, verified_identity, stat.S_ISREG)
+    except BaseException:
+        if archive_path is not None:
+            report(
+                f"Verified ZIP publication at {archive_path} was not confirmed. "
+                f"The ZIP path was left untouched by cleanup. Export kept: {destination}"
+            )
+        try:
+            # A native rename might have consumed the stage before raising.
+            clean_stage(missing_ok=True)
+        except BaseException as cleanup_error:  # noqa: BLE001
+            # Even a second interrupt must not replace the original exception.
+            report(
+                f"Could not clean ZIP staging directory {stage_directory}: {cleanup_error}"
+            )
         raise
 
     try:
-        temporary_path.unlink()
-    except OSError as cleanup_error:
-        raise OSError(
-            f"Verified ZIP was published at {archive_path}, but its staging file "
-            f"could not be removed at {temporary_path}: {cleanup_error}. "
-            f"Export kept: {destination}"
-        ) from cleanup_error
+        clean_stage(missing_ok=stage_consumed)
+    except BaseException as cleanup_error:
+        report(
+            f"Unconfirmed public ZIP path: {archive_path}; staging cleanup "
+            f"failed at {stage_directory}: {cleanup_error}. Export kept: {destination}"
+        )
+        raise
+    try:
+        published = _zip_cleanup_entry(archive_path, verified_identity, directory=False)
+        if (published.st_size, published.st_mtime_ns) != (
+            verified_identity.st_size,
+            verified_identity.st_mtime_ns,
+        ):
+            raise OSError(f"Verified ZIP changed during publication: {archive_path}")
+        if _verified_identity is not None:
+            if _zip_cleanup_digest(archive_path, published) != verified_digest:
+                raise OSError(
+                    f"Verified ZIP bytes changed during publication: {archive_path}"
+                )
+            _verified_identity.append((published, None))
+    except BaseException:
+        report(
+            f"ZIP publication at {archive_path} was not confirmed after staging cleanup. "
+            f"The public path was left untouched. Export kept: {destination}"
+        )
+        raise
     return archive_path
 
 
-def clear_read_only_and_retry(function, path, exception):
-    """Let rmtree remove an entry whose permission denies the deletion.
+def _zip_cleanup_entry(file, expected=None, *, directory=None):
+    info = file.lstat()
+    is_directory = stat.S_ISDIR(info.st_mode)
+    if (
+        not (is_directory or stat.S_ISREG(info.st_mode))
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or (directory is not None and directory != is_directory)
+        or (expected is not None and not os.path.samestat(info, expected))
+    ):
+        raise OSError(f"Unsafe ZIP-only cleanup entry: {file}")
+    return info
 
-    An exported folder can hold a read-only directory once a
-    permission-preserving copy has touched it, and `--zip-only` would then
-    fail halfway through its own cleanup. Retrying one entry after widening
-    its own mode is enough: the parent stays as it was.
-    """
-    Path(path).chmod(stat.S_IRWXU)
-    function(path)
+
+def _hash_zip_stream(stream):
+    stream.seek(0)
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.digest()
+
+
+def _zip_cleanup_digest(file, expected):
+    with _open_zip_cleanup_file(file) as stream:
+        before = os.fstat(stream.fileno())
+        if not os.path.samestat(before, expected) or not stat.S_ISREG(before.st_mode):
+            raise OSError(f"Verified ZIP was replaced: {file}")
+        digest = _hash_zip_stream(stream)
+        after = os.fstat(stream.fileno())
+    public = _zip_cleanup_entry(file, expected, directory=False)
+    version = _zip_cleanup_file_version(expected)
+    if any(
+        _zip_cleanup_file_version(info) != version for info in (before, after, public)
+    ):
+        raise OSError(f"Verified ZIP changed while hashing: {file}")
+    return digest
+
+
+def _match_zip_cleanup_file(file, verification):
+    expected, digest = verification
+    # On older Windows Python, st_ctime is creation time, not change time.
+    if digest is not None and _zip_cleanup_digest(file, expected) != digest:
+        raise OSError(f"Verified ZIP changed before cleanup: {file}")
+    actual = _zip_cleanup_entry(file, expected, directory=False)
+    if _zip_cleanup_file_version(actual) != _zip_cleanup_file_version(expected):
+        raise OSError(f"Verified ZIP changed before cleanup: {file}")
+
+
+@contextlib.contextmanager
+def _open_zip_cleanup_file(file, parent_fd=None):
+    try:
+        extra_flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    except AttributeError as error:
+        raise OSError("ZIP cleanup requires O_NOFOLLOW and O_NONBLOCK.") from error
+
+    with open(
+        file,
+        "rb",
+        opener=lambda name, flags: os.open(name, flags | extra_flags, dir_fd=parent_fd),
+    ) as stream:
+        yield stream
+
+
+@contextlib.contextmanager
+def _zip_cleanup_directory(file, expected, parent_fd=None):
+    name = file if parent_fd is None else file.name
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+    )
+    try:
+        if not os.path.samestat(os.fstat(descriptor), expected):
+            raise OSError(f"Export directory changed during ZIP cleanup: {file}")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _zip_cleanup_stat(file, parent_fd):
+    if parent_fd is None:
+        return _zip_cleanup_entry(file)
+    info = os.stat(file.name, dir_fd=parent_fd, follow_symlinks=False)
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise OSError(f"Unsafe ZIP-only cleanup entry: {file}")
+    return info
+
+
+def _zip_cleanup_names(file, descriptor):
+    if descriptor is None:
+        return {entry.name for entry in file.iterdir()}
+    with os.scandir(descriptor) as entries:
+        return {entry.name for entry in entries}
+
+
+def _zip_cleanup_file_version(info):
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _compare_zip_cleanup_tree(
+    detached, root_identity, root_name, archive_path, identity, *, parent_fd=None
+):
+    _match_zip_cleanup_file(archive_path, identity)
+    with _open_zip_cleanup_file(archive_path) as stream:
+        if not os.path.samestat(os.fstat(stream.fileno()), identity[0]):
+            raise OSError(f"Verified ZIP changed before cleanup: {archive_path}")
+        with zipfile.ZipFile(stream) as archive:
+            entries = {}
+            for member in archive.infolist():
+                if member.filename in entries:
+                    raise OSError(f"Duplicate ZIP member: {member.filename}")
+                entries[member.filename] = member
+
+            def compare(file, name, info, parent_fd):
+                is_directory = stat.S_ISDIR(info.st_mode)
+                member = entries.pop(name + "/" if is_directory else name, None)
+                expected_type = stat.S_IFDIR if is_directory else stat.S_IFREG
+                if (
+                    member is None
+                    or stat.S_IFMT(member.external_attr >> 16) != expected_type
+                ):
+                    raise OSError(f"Export namespace or type differs from ZIP: {file}")
+                if is_directory:
+                    with _zip_cleanup_directory(file, info, parent_fd) as descriptor:
+                        children = {}
+                        for child_name in _zip_cleanup_names(file, descriptor):
+                            child = file / child_name
+                            children[child_name] = compare(
+                                child,
+                                f"{name}/{child_name}",
+                                _zip_cleanup_stat(child, descriptor),
+                                descriptor,
+                            )
+                    return info, children
+                if info.st_nlink != 1:
+                    raise OSError(
+                        f"ZIP-only cleanup cannot remove a multiply linked file: {file}"
+                    )
+                leaf = file if parent_fd is None else file.name
+                with (
+                    _open_zip_cleanup_file(leaf, parent_fd) as source,
+                    archive.open(member) as saved,
+                ):
+                    actual = os.fstat(source.fileno())
+                    if not os.path.samestat(actual, info) or not stat.S_ISREG(
+                        actual.st_mode
+                    ):
+                        raise OSError(
+                            f"Export file changed during ZIP comparison: {file}"
+                        )
+                    while True:
+                        block = source.read(1024 * 1024)
+                        if block != saved.read(1024 * 1024):
+                            raise OSError(f"Export bytes differ from ZIP: {file}")
+                        if not block:
+                            break
+                    if _zip_cleanup_file_version(
+                        os.fstat(source.fileno())
+                    ) != _zip_cleanup_file_version(actual):
+                        raise OSError(
+                            f"Export file changed during ZIP comparison: {file}"
+                        )
+                return actual, None
+
+            manifest = compare(detached, root_name, root_identity, parent_fd)
+            if entries:
+                raise OSError("Export is missing entries present in the verified ZIP.")
+        actual = os.fstat(stream.fileno())
+        if _zip_cleanup_file_version(actual) != _zip_cleanup_file_version(identity[0]):
+            raise OSError(
+                f"Verified ZIP changed during cleanup comparison: {archive_path}"
+            )
+    _match_zip_cleanup_file(archive_path, identity)
+    return manifest
+
+
+def _make_zip_cleanup_directory_writable(descriptor):
+    info = os.fstat(descriptor)
+    if info.st_uid == os.geteuid() and info.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.fchmod(descriptor, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+
+
+def _check_zip_cleanup_manifest_entry(file, expected, parent_fd):
+    actual = _zip_cleanup_stat(file, parent_fd)
+    if (
+        not os.path.samestat(actual, expected)
+        or stat.S_IFMT(actual.st_mode) != stat.S_IFMT(expected.st_mode)
+        or (
+            stat.S_ISREG(actual.st_mode)
+            and _zip_cleanup_file_version(actual) != _zip_cleanup_file_version(expected)
+        )
+    ):
+        raise OSError(f"Export entry changed after ZIP comparison: {file}")
+    return actual
+
+
+def _delete_zip_cleanup_entry(file, expected, parent_fd, function, check_archive):
+    check_archive()
+    _check_zip_cleanup_manifest_entry(file, expected, parent_fd)
+    function(file.name, dir_fd=parent_fd)
+
+
+def _walk_zip_cleanup_manifest(file, manifest, parent_fd, *, check_archive=None):
+    expected, children = manifest
+    _check_zip_cleanup_manifest_entry(file, expected, parent_fd)
+    if children is None:
+        if check_archive is not None:
+            _delete_zip_cleanup_entry(
+                file, expected, parent_fd, os.unlink, check_archive
+            )
+        return
+    with _zip_cleanup_directory(file, expected, parent_fd) as descriptor:
+        if _zip_cleanup_names(file, descriptor) != children.keys():
+            raise OSError(f"Export namespace changed after ZIP comparison: {file}")
+        if check_archive is not None and descriptor is not None:
+            _make_zip_cleanup_directory_writable(descriptor)
+        for name, child in children.items():
+            _walk_zip_cleanup_manifest(
+                file / name, child, descriptor, check_archive=check_archive
+            )
+    if check_archive is not None:
+        # rmdir cannot remove unexpected additions, even after the last check.
+        _delete_zip_cleanup_entry(file, expected, parent_fd, os.rmdir, check_archive)
+
+
+def _remove_verified_zip_export(
+    destination, root_identity, archive_path, archive_identity
+):
+    if os.name == "nt":
+        raise DownloadError(
+            f"Safe export removal for --zip-only is unavailable on Windows. "
+            f"ZIP left untouched: {archive_path}. Export left untouched: {destination}."
+        )
+    private = None
+    private_identity = None
+    detached = None
+    deletion_started = False
+    try:
+        _match_zip_cleanup_file(archive_path, archive_identity)
+        _zip_cleanup_entry(destination, root_identity, directory=True)
+        private = Path(tempfile.mkdtemp(prefix=".ghd-cleanup-", dir=destination.parent))
+        private_identity = _zip_cleanup_entry(private, directory=True)
+        detached = private / "export"
+        # The child is vacant in our fresh directory; native exclusive rename
+        # is needed only for restoration into the public namespace.
+        try:
+            destination.rename(detached)
+        except PermissionError:
+            # Darwin can require write access on a directory to change its
+            # parent. Validate the public tree before granting just its root
+            # owner access; still validate again after the move.
+            if sys.platform != "darwin" or root_identity.st_mode & stat.S_IWUSR:
+                raise
+            _compare_zip_cleanup_tree(
+                destination,
+                root_identity,
+                destination.name,
+                archive_path,
+                archive_identity,
+            )
+            with _zip_cleanup_directory(destination, root_identity) as descriptor:
+                _make_zip_cleanup_directory_writable(descriptor)
+            _zip_cleanup_entry(private, private_identity, directory=True)
+            destination.rename(detached)
+        _zip_cleanup_entry(detached, root_identity, directory=True)
+        with _zip_cleanup_directory(private, private_identity) as parent_fd:
+            manifest = _compare_zip_cleanup_tree(
+                detached,
+                root_identity,
+                destination.name,
+                archive_path,
+                archive_identity,
+                parent_fd=parent_fd,
+            )
+            _walk_zip_cleanup_manifest(detached, manifest, parent_fd)
+            _match_zip_cleanup_file(archive_path, archive_identity)
+            deletion_started = True
+            _walk_zip_cleanup_manifest(
+                detached,
+                manifest,
+                parent_fd,
+                check_archive=lambda: _match_zip_cleanup_file(
+                    archive_path, archive_identity
+                ),
+            )
+        _zip_cleanup_entry(private, private_identity, directory=True)
+        private.rmdir()
+    except BaseException:
+        retained = destination
+        recovery_error = None
+        try:
+            if detached is not None:
+                try:
+                    _zip_cleanup_entry(detached, root_identity, directory=True)
+                except FileNotFoundError:
+                    _zip_cleanup_entry(destination, root_identity, directory=True)
+                else:
+                    retained = detached
+                    if not deletion_started:
+                        _zip_cleanup_entry(private, private_identity, directory=True)
+                        _rename_zip_exclusive(detached, destination)
+                        _zip_cleanup_entry(destination, root_identity, directory=True)
+                        retained = destination
+            else:
+                _zip_cleanup_entry(destination, root_identity, directory=True)
+            if private_identity is not None and retained == destination:
+                _zip_cleanup_entry(private, private_identity, directory=True)
+                private.rmdir()
+        except BaseException as error:  # noqa: BLE001
+            # A rename may have completed before raising; confirm either name anew.
+            recovery_error = error
+        confirmed = None
+        for candidate in (retained, detached, destination):
+            if candidate is None:
+                continue
+            try:
+                _zip_cleanup_entry(candidate, root_identity, directory=True)
+            except BaseException:  # noqa: BLE001, S112
+                # This name is not confirmed; try the other recovery name.
+                continue
+            confirmed = candidate
+            break
+        try:
+            _match_zip_cleanup_file(archive_path, archive_identity)
+        except BaseException:  # noqa: BLE001
+            zip_status = "Unconfirmed public ZIP path (untouched by cleanup)"
+        else:
+            zip_status = "Verified ZIP path (untouched)"
+        try:
+            print(
+                f"ZIP-only cleanup failed. {zip_status}: {archive_path}. "
+                + (
+                    f"Export retained (possibly partial): {confirmed}. "
+                    if confirmed
+                    else "Original export identity could not be located. "
+                )
+                + (
+                    f"Check cleanup directory: {private}. "
+                    if private is not None
+                    else ""
+                )
+                + (f"Recovery error: {recovery_error}" if recovery_error else ""),
+                file=sys.stderr,
+            )
+        except BaseException:  # noqa: BLE001, S110
+            # Never mask the primary failure or interrupt with diagnostics.
+            pass
+        raise
 
 
 def package_download(destination, no_zip=False, zip_only=False, file_modes=None):
-    """ZIP by default; remove the exported directory only after verification."""
+    """ZIP by default; remove only a detached export that still matches the ZIP."""
     if not archive_requested(no_zip, zip_only):
         return None
-    archive_path = create_zip(destination, file_modes=file_modes)
-    if zip_only:
-        shutil.rmtree(destination, onexc=clear_read_only_and_retry)
+    if not zip_only:
+        return create_zip(destination, file_modes=file_modes)
+    destination = Path(destination).absolute()
+    if os.name == "nt":
+        archive_path = create_zip(destination, file_modes=file_modes)
+        raise DownloadError(
+            "Safe export removal for --zip-only is unavailable on Windows. "
+            f"Verified ZIP kept: {archive_path}. Export kept: {destination}. "
+            "Use default mode to keep both."
+        )
+    root_identity = _zip_cleanup_entry(destination, directory=True)
+    verified = []
+    archive_path = create_zip(
+        destination, file_modes=file_modes, _verified_identity=verified
+    )
+    (archive_identity,) = verified
+    _remove_verified_zip_export(
+        destination, root_identity, archive_path, archive_identity
+    )
     return archive_path
 
 
