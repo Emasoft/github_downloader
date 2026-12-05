@@ -213,13 +213,20 @@ class DownloadRegressionTests(unittest.TestCase):
         self.invoke(["skill"], success=False)
         self.assertEqual(sentinel.read_bytes(), b"Keep me\n")
 
-    def test_existing_zip_is_unchanged_and_prevents_download(self):
+    def test_existing_zip_is_preserved_and_new_archive_gets_suffix(self):
         archive_path = self.destination.with_name(self.destination.name + ".zip")
         archive_path.write_bytes(b"Existing archive\n")
-        result = self.invoke(["skill"], success=False)
-        self.assertIn("ZIP destination already exists", result.stderr)
+        result = self.invoke(["skill/normal.txt"])
         self.assertEqual(archive_path.read_bytes(), b"Existing archive\n")
-        self.assertFalse(self.destination.exists())
+        expected = b"Main version\n"
+        self.assertEqual((self.destination / "skill/normal.txt").read_bytes(), expected)
+        suffixed = self.destination.with_name(self.destination.name + "-1.zip")
+        with zipfile.ZipFile(suffixed) as archive:
+            self.assertEqual(
+                archive.read(self.destination.name + "/skill/normal.txt"), expected
+            )
+            self.assertIsNone(archive.testzip())
+        self.assertIn(suffixed.name, result.stdout)
 
     def test_no_zip_does_not_replace_an_existing_archive(self):
         archive_path = self.destination.with_name(self.destination.name + ".zip")

@@ -14,7 +14,9 @@ default. The script is standalone and uses only Python's standard library.
 - [Command-line options](#command-line-options)
 - [Download a folder](#download-a-folder)
 - [ZIP choices](#zip-choices)
+- [Turning the checks off](#turning-the-checks-off)
 - [Additional examples](#additional-examples)
+- [Use cases](#use-cases)
 - [How references are handled](#how-references-are-handled)
 - [When a complete export is impossible](#when-a-complete-export-is-impossible)
 - [Exit codes](#exit-codes)
@@ -23,10 +25,9 @@ default. The script is standalone and uses only Python's standard library.
 
 ## Requirements
 
-- Python 3.13.18, the version pinned in `.python-version`. Every command below
-  runs through `uv run --locked`, which fetches that interpreter when needed.
-  [Install as a command](#install-as-a-command) is the one route that does not
-  use `uv`.
+- Python 3.13.18, the version pinned in `.python-version`. For the checkout
+  workflow, `uv run --locked` fetches that interpreter when needed.
+  [Install as a command](#install-as-a-command) does not use `uv`.
 - A Git installation able to make partial and shallow clones. Tested with Git
   2.56.1; older versions are not verified by this project.
 - GitHub CLI (`gh`) for `--setup-git` or `--use-gh`. Tested with gh 2.46.0.
@@ -110,13 +111,11 @@ offline suites natively on `ubuntu-latest`, `windows-latest` and
 `macos-latest` for every push. The integration suites that need POSIX
 symlinks and POSIX filenames run only on Linux.
 
-The examples below are POSIX shell. On Windows, run them from PowerShell or
-Command Prompt with the same `uv run --locked` prefix:
-
-```powershell
-uv run --locked python github_download.py --setup-git
-uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package --output package-download
-```
+For CLI examples, see the [generated CLI help](README.md#usage). From a
+checkout on Windows, use the same `uv run --locked python` prefix in PowerShell
+or Command Prompt. Use one line rather than POSIX backslash continuations and
+follow your shell’s quoting rules. In Command Prompt, use double quotes for
+paths with spaces (for example, `"docs/Release notes.md"`), not single quotes.
 
 The setup reminder uses the currently running Python interpreter rather than
 assuming a `python`, `python3` or `py` command exists.
@@ -132,19 +131,74 @@ handled explicitly. Git executable modes are written directly into ZIP
 metadata, including when the host filesystem cannot represent Unix modes.
 
 Filesystem restrictions still apply. Windows cannot represent every filename
-allowed on Linux. On case-insensitive Windows or macOS volumes, names such as
-`README` and `readme` may collide. Unsupported names and collisions fail rather
-than silently dropping content. Very long paths depend on operating-system,
-filesystem, and Git configuration. Creating a ZIP does not bypass those
-restrictions, because the export is assembled as a folder first.
+allowed on Linux. Unsupported names and collisions fail rather than silently
+dropping content. Every check runs before anything is written, so a rejected
+export leaves no partial directory behind.
+
+When filename checks are enabled:
+
+- **Component length.** A single path component over 255 bytes is refused. The
+  limit is counted in bytes, which is the `ext4` rule and at least as strict as
+  the 255-unit rule of APFS and HFS+, so a name that passes here passes on
+  Linux, macOS and Windows. This counts bytes, not characters: 85 CJK
+  characters reach the limit.
+- **Control characters.** Refused, except TAB. A name with a newline, bell or
+  escape produces a file that most tools cannot open again.
+- **Trailing space or period.** With checks enabled, Windows rejects these
+  endings. POSIX retains them and reports them when the export succeeds.
+  A Windows copy may not preserve the names: APFS and `ext4` can store `trail `
+  and `trail` separately, but Windows can strip the trailing space, causing a
+  collision. A *leading* space is kept.
+- **Invisible formatting characters.** Refused: zero-width space, bidi
+  overrides, the byte-order mark and similar. They render as nothing, so two
+  files can look identical in a listing, and a right-to-left override can
+  disguise a file extension.
+- **Case and Unicode-normalization collisions.** `README.md` beside
+  `readme.md`, or an NFC `café` beside its NFD twin, cannot coexist on a
+  default Windows or macOS volume. Both are detected on the finished export
+  plan, which is the only point where a subtree's full sibling set is known;
+  the failure names both tracked paths.
+
+Everything else is the destination's decision:
+
+- Paths longer than the operating system's limit depend on operating-system,
+  filesystem, and Git configuration. Creating a ZIP does not bypass it, because
+  the export is assembled as a folder first.
+- `--output` is checked as a folder name. If the outer ZIP filename needs to
+  be shortened to fit, the output folder name and ZIP member names are preserved.
+
+**Line endings are never rewritten.** Git stores each blob's terminators
+verbatim and the export writes them verbatim, because files are opened in
+binary mode and no text decoding happens anywhere in the write path. A file
+committed with CRLF arrives with CRLF, and a file with mixed endings arrives
+mixed. `detect_line_endings` reports `lf`, `crlf`, `cr` or `mixed` for a text
+payload and returns nothing for binary content, so a file that needs fixing can
+be identified; the downloader itself will not change it. If you want line
+endings normalized, do it after the export with a tool that states what it
+changes.
+
+### How the files are written
+
+Every file is written under a temporary name in its own folder and renamed
+into place once it is complete, so an interrupted run never leaves a
+half-written file behind. The complete folder is published the same way: it
+is assembled in a temporary directory next to the destination and moved in
+one step, so the destination is either absent or whole. The folder is moved
+into place with a single atomic replace where the platform has one; on
+Windows the move is an ordinary rename, which still leaves the destination
+absent rather than half-populated.
+
+File modes come from Git, not from this machine: a file recorded as
+executable stays executable, everything else stays readable. The same modes
+go into the ZIP, including the ones a host filesystem cannot express, so an
+archive made on Windows still extracts with the right permissions on Linux.
+A ZIP of a read-only folder can be removed without a manual `chmod`. File
+timestamps are set to the exported commit's time, because a shallow clone
+carries no per-file history.
 
 ## GitHub setup
 
-Run once:
-
-```bash
-uv run --locked python github_download.py --setup-git
-```
+For the one-time setup invocation, see the [generated CLI help](README.md#usage).
 
 This executes, in order, with interactive terminal input enabled:
 
@@ -166,39 +220,14 @@ download. This checks current state, not the historical execution of commands.
 
 ## Command-line options
 
-```
-usage: github_download.py [options] URL PATH [PATH ...]
-       github_download.py --setup-git
-```
-
-| Argument or option | Effect |
-| --- | --- |
-| `URL` | Clone URL of the repository, HTTPS or SSH. |
-| `PATH ...` | One or more literal repository-relative files or folders. `.` selects the repository root. Required unless `--setup-git` is used. |
-| `-o`, `--output DIR` | Destination folder, which must not exist yet. Default `github-download`; the ZIP is `DIR.zip`. |
-| `-b`, `--branch REF` | Branch or tag to read. When omitted, the repository's default branch is used. |
-| `--use-gh` | Use `gh` as the HTTPS credential helper for `github.com` in this download. Needed only for a private repository when `gh` is your credential source. |
-| `--no-zip` | Keep the folder, create no ZIP. |
-| `--zip-only` | Keep only the verified ZIP. Overrides `--no-zip` in either order. |
-| `--setup-git` | Run GitHub login and Git credential setup. Must be used alone. |
-| `--version` | Print the version and exit. |
-| `-h`, `--help` | Print the help text and exit. |
-
-If a path starts with `-`, put every option first, then `--`, then the URL and
-the paths, for example
-`uv run --locked python github_download.py -o out -- REPOSITORY_URL -strange-file.txt`.
-Quote paths containing spaces or shell pattern characters.
+See the [generated CLI help](README.md#usage) for syntax, options, quoting
+rules, and examples.
 
 ## Download a folder
 
-```bash
-uv run --locked python github_download.py \
-  https://github.com/OWNER/REPOSITORY.git \
-  src/my-package \
-  --output package-download
-```
-
-The output preserves repository-relative paths:
+See the folder download example in the [generated CLI help](README.md#usage).
+With `package-download` as the destination and `src/my-package` selected, the
+output preserves repository-relative paths:
 
 - Folder: `package-download/src/my-package/`
 - Archive: `package-download.zip`
@@ -211,60 +240,70 @@ source files and are included when they lie inside the selected content.
 
 ## ZIP choices
 
-| Options | Result |
-| --- | --- |
-| No ZIP option | Keep the downloaded folder and create its sibling ZIP. |
-| `--no-zip` | Keep only the downloaded folder; create no ZIP. |
-| `--zip-only` | Create and verify the ZIP, then remove the downloaded folder. |
-| `--no-zip --zip-only` | Same as `--zip-only`. |
-| `--zip-only --no-zip` | Same as `--zip-only`. |
+See the [generated CLI help](README.md#usage) for ZIP options and precedence.
 
-The ZIP is named by appending `.zip` to the destination directory name. An
-existing destination directory, file, symlink or ZIP is never overwritten: the
-download fails and names the occupied path. An existing ZIP is irrelevant when
-`--no-zip` is used without `--zip-only`.
+The requested output folder must not exist. When a ZIP is requested, the
+command tries `DIR.zip` first. On definite name conflicts, it tries
+`DIR-1.zip`, `DIR-2.zip`, and so on. If the name is too long, it shortens only the
+outer ZIP stem to fit; the output folder and ZIP member paths are unchanged. The command
+reports the actual name of the published archive. POSIX publishes the ZIP with a
+hard link or an atomic exclusive rename; Windows uses a native exclusive rename.
+Neither reserves the ZIP name and then replaces the reservation. On Windows,
+use a stable output path you control and protect from untrusted changes; the
+command does not verify its access permissions. An existing ZIP is irrelevant
+when `--no-zip` is used without `--zip-only`.
 
-ZIP verification checks its entire member list and every member's CRC. The
-folder is removed only after verification and successful archive publication.
-If ZIP creation or verification fails, the completed folder remains available.
+ZIP verification checks the member list and CRCs for every entry. If ZIP
+creation, verification, or publication fails, the command keeps the completed
+requested folder and prints an error. If ZIP publication is not confirmed or ZIP
+staging cleanup fails, use the retained folder and independently verify any ZIP
+before relying on it. On POSIX, `--zip-only` starts removing the folder only
+after the verified ZIP is published and staging cleanup succeeds. If POSIX
+folder removal fails after confirmed ZIP publication, the folder at the
+reported path may contain only part of the export.
+
+On Windows, safe folder removal is unavailable. After successful ZIP
+publication and staging cleanup, `--zip-only` retains the verified ZIP and the
+folder, reports both paths, and exits with status 1. Use the default mode to
+keep both or `--no-zip` to keep only the folder.
+
 The archive stores Git executable permission bits on every host and includes
 hidden files and directories. Whether an extraction utility restores those
 permission bits is up to that utility.
 
-`--zip-only` reduces the final retained files. Creating a ZIP still needs
-temporary disk space for the exported folder and the ZIP at the same time.
+Creating a ZIP still needs temporary disk space for the exported folder and
+the ZIP at the same time.
 Git caches are removed before ZIP creation.
+
+### Turning the checks off
+
+`--no-checks` skips portable-filename checks on the export plan and the
+output-name length limit. Explicitly selected paths still undergo filename
+validation. Content resolution still applies: symlinks, submodules, LFS, and
+Git-annex are checked because failure there would leave the export incomplete.
+
+Use it only if you know the destination can represent the names the export
+plan would otherwise reject. A name may write successfully here but fail or
+change on a case-insensitive or Windows destination. A collision that the
+export plan would catch up front may instead fail during the write.
 
 ## Additional examples
 
-Download one folder and keep only its ZIP:
+See the [generated CLI help](README.md#usage) for commands and options. In a
+checkout, prefix the examples with `uv run --locked python` followed by a
+space. After a [command-line install](#install-as-a-command),
+`command -v github_download` checks whether the macOS or Linux command is on
+`PATH`.
 
-```bash
-uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
-  src/my-package --output package-download --zip-only
-```
+### Use cases
 
-Keep the folder without a ZIP:
-
-```bash
-uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
-  src/my-package --output package-download --no-zip
-```
-
-Select several paths and a specific branch or tag:
-
-```bash
-uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
-  src/my-package shared/examples README.md \
-  --branch release-1.0 --output release-download
-```
-
-Select gh's credential helper only for this run:
-
-```bash
-uv run --locked python github_download.py https://github.com/OWNER/REPOSITORY.git \
-  src/my-package --output package-download --use-gh
-```
+- **Choose a destination.** With `src/my-package` selected and `pkg` as the
+  destination, the folder is `pkg/src/my-package/` and its sibling archive is
+  `pkg.zip` by default.
+- **Bundle several paths.** Selecting `src/app`, `tests`, and `docs` in one
+  download preserves all three paths under one destination.
+- **Export a frozen release.** Select the release tag to export its recorded
+  content, not the current tip of its branch.
 
 After `--setup-git`, normal Git commands already use the configured helper;
 `--use-gh` remains useful as an explicit per-command selection. It supports
@@ -273,26 +312,12 @@ hosts when this option is omitted. Authentication also applies to later Git
 fetches and LFS requests; other hosts or SSH submodule URLs may require their
 own normal credentials.
 
-Use `.` as the selected path to export the repository root. Use `--` before
-the URL and paths when a literal requested path starts with a dash:
-
-```bash
-uv run --locked python github_download.py --output selected-files --no-zip -- \
-  https://github.com/OWNER/REPOSITORY.git -strange-file.txt
-```
-
-Here `-strange-file.txt` after `--` is an ordinary repository path, not an
-option. `--setup-git` must always be used alone, and it cannot appear after
-`--`.
+For examples of exporting the whole repository or selecting a path that starts
+with a dash, see the [generated CLI help](README.md#usage).
 
 ## Exit codes
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Success. |
-| `1` | Failure: a Git command failed, referenced content could not be resolved, a filename is unsupported by the destination filesystem, the destination is occupied, or the ZIP failed verification. The diagnostic is on stderr. |
-| `2` | Argument error: unknown option, `--setup-git` combined with other arguments, or a missing URL. Printed by the argument parser, not by a failed download. |
-| `130` | Interrupted with Ctrl-C. |
+See the [generated CLI help](README.md#usage) for exit codes.
 
 ## How references are handled
 
@@ -355,9 +380,13 @@ The command fails instead of producing a success ZIP for unresolved references:
   git-annex and its storage backend; this downloader does not hydrate them.
 - Unsupported custom Git smudge filters, such as a filter requiring a key or
   an application-specific decoder.
-- Filenames that the destination filesystem cannot represent, including
-  collisions on case-insensitive filesystems. Windows device names, drive
-  prefixes, alternate data streams, and invalid path characters are rejected.
+- Filenames rejected by the enabled checks, including overlong components,
+  unsupported control or invisible formatting characters, case or Unicode
+  normalization collisions, and Windows-specific invalid names (such as device
+  names, drive prefixes, alternate data streams, or invalid characters). With
+  checks enabled, Windows rejects trailing spaces or periods. POSIX retains
+  them and reports them when the export succeeds. See
+  [platform compatibility](#platform-compatibility).
 
 Git never receives files that were never committed, ignored local build
 outputs, local-only data, or empty directories that have no recorded tree
@@ -367,9 +396,21 @@ not treated as submodule declarations or instructions to run project code.
 
 For supported content, the export is assembled in a temporary directory and
 published only after resolution and hydration succeed. Errors during that
-phase leave neither a completed destination nor a ZIP. A later packaging
-failure preserves the completed destination. Interrupted operations return
-exit code 130; ordinary errors return 1; argument errors return 2.
+phase leave neither a completed destination nor a ZIP. If ZIP creation,
+verification, or publication fails, the command reports the error and retains
+the completed requested folder. If ZIP publication is not confirmed or ZIP
+staging cleanup fails, use the retained folder and independently verify any ZIP
+before relying on it. If POSIX folder removal fails after confirmed ZIP
+publication, the folder at the reported path may contain only part of the export.
+See [exit codes](#exit-codes).
+
+Before ZIP packaging, Ctrl-C, `SIGTERM` and `SIGHUP` all unwind the temporary
+workspace, so interruption during the export stage leaves no half-written
+content beside the destination. For ZIP-stage failures, see the guidance above.
+A hard kill (`SIGKILL`) can leave an abandoned workspace. Later runs do not
+sweep it. A kill between reserving the destination name and renaming the
+finished folder into place can also leave an empty destination directory;
+the next run reports it as occupied rather than overwriting it.
 
 ## Validation
 
