@@ -182,6 +182,37 @@ class ArchiveTests(unittest.TestCase):
                 mode = archive.getinfo("my-skill/run.sh").external_attr >> 16
                 self.assertEqual(stat.S_IMODE(mode), 0o755)
 
+    def test_zip_fallback_preserves_reused_staging_path(self):
+        destination = self.root / "my-skill.zip"
+        sentinel = b"reused ZIP staging path"
+        staging_paths = []
+        original_replace = Path.replace
+
+        def replace(source, target):
+            result = original_replace(source, target)
+            if Path(target) == destination:
+                source.write_bytes(sentinel)
+                staging_paths.append(source)
+            return result
+
+        with (
+            mock.patch.object(
+                subject.os,
+                "link",
+                side_effect=PermissionError("Hard links unsupported"),
+            ),
+            mock.patch.object(Path, "replace", replace),
+        ):
+            archive_path = subject.create_zip(self.directory)
+
+        self.assertEqual(archive_path, destination)
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read("my-skill/SKILL.md"), b"# Example\n")
+        self.assertEqual(len(staging_paths), 1)
+        self.assertTrue(staging_paths[0].is_file())
+        self.assertEqual(staging_paths[0].read_bytes(), sentinel)
+
     def test_no_zip_keeps_only_directory(self):
         self.assertIsNone(subject.package_download(self.directory, no_zip=True))
         self.assertTrue(self.directory.exists())
@@ -267,21 +298,207 @@ class ArchiveTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             self.assertEqual(archive.read("my-skill/SKILL.md"), b"# Example\n")
 
-    def test_failed_fallback_removes_reservation_and_keeps_directory(self):
+    def _run_zip_publication(self, failure):
+        destination = self.root.resolve() / "export"
+        zip_path = destination.with_suffix(".zip")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        stages, stage_unlinks, reservations, close_calls, zip_opens = [], [], [], [], []
+        original_link, original_open, original_close = os.link, os.open, os.close
+        original_replace, original_unlink = Path.replace, Path.unlink
+
+        def export_content(resolver, selections, content, **kwargs):
+            content.mkdir()
+            (content / "SKILL.md").write_bytes(b"# Example\n")
+            return 1, 0, 0, 0
+
+        def link(source, target):
+            self.assertEqual(target, zip_path)
+            stages.append(source)
+            if failure == "link cleanup":
+                return original_link(source, target)
+            if failure == "reservation conflict":
+                target.write_bytes(b"previous result")
+            raise PermissionError("Hard links unsupported")
+
+        def open_file(path, flags, *args, **kwargs):
+            if Path(path) != zip_path:
+                return original_open(path, flags, *args, **kwargs)
+            zip_opens.append(flags)
+            fd = original_open(path, flags, *args, **kwargs)
+            reservations.append((fd, os.fstat(fd)))
+            return fd
+
+        def close(fd):
+            original_close(fd)
+            if reservations and fd == reservations[-1][0]:
+                close_calls.append(fd)
+                if failure == "reservation close":
+                    raise OSError("Reserved descriptor close failed")
+
+        def replace(source, target):
+            if target != zip_path:
+                return original_replace(source, target)
+            self.assertNotEqual(failure, "reservation close")
+            self.assertEqual(target.read_bytes(), b"")
+            if failure == "before rename":
+                raise KeyboardInterrupt
+            if failure in {"after rename", "after rename reused"}:
+                original_replace(source, target)
+                if failure == "after rename reused":
+                    source.write_bytes(b"unrelated staging name")
+                raise KeyboardInterrupt
+            raise OSError("Primary ZIP publication failure")
+
+        def unlink(path, *args, **kwargs):
+            if path in stages:
+                stage_unlinks.append(path)
+                if failure in {"replace cleanup", "link cleanup"}:
+                    raise PermissionError("Secondary staging unlink failure")
+            return original_unlink(path, *args, **kwargs)
+
         with (
-            mock.patch.object(
-                subject.os,
-                "link",
-                side_effect=PermissionError("Hard links unsupported"),
-            ),
-            mock.patch.object(
-                subject.os, "replace", side_effect=PermissionError("Cannot publish")
-            ),
-            self.assertRaises(PermissionError),
+            mock.patch.object(subject, "check_github_setup"),
+            mock.patch.object(subject, "install_interrupt_handlers"),
+            mock.patch.object(subject, "Repository"),
+            mock.patch.object(subject, "ContentResolver") as resolver,
+            mock.patch.object(subject, "write_export", side_effect=export_content),
+            mock.patch.object(subject.os, "link", link),
+            mock.patch.object(subject.os, "open", open_file),
+            mock.patch.object(subject.os, "close", close),
+            mock.patch.object(Path, "replace", replace),
+            mock.patch.object(Path, "unlink", unlink),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
         ):
-            subject.package_download(self.directory, zip_only=True)
-        self.assertTrue(self.directory.exists())
-        self.assertFalse((self.root / "my-skill.zip").exists())
+            resolver.return_value.plan.return_value = ([], [(None, ("SKILL.md",))])
+            result = subject.main(
+                [
+                    "https://github.com/example/repo",
+                    ".",
+                    "--zip-only",
+                    "--output",
+                    str(destination),
+                ]
+            )
+
+        diagnostic = stderr.getvalue()
+        self.assertNotIn("Download complete:", stdout.getvalue())
+        self.assertNotIn(f"ZIP: {zip_path}", stdout.getvalue() + diagnostic)
+        self.assertTrue(destination.is_dir(), diagnostic)
+        self.assertEqual((destination / "SKILL.md").read_bytes(), b"# Example\n")
+        self.assertEqual(len(stages), 1)
+        if failure != "link cleanup":
+            self.assertEqual(len(zip_opens), 1)
+            self.assertTrue(zip_opens[0] & os.O_EXCL)
+        self.assertEqual(close_calls, [fd for fd, _ in reservations])
+        return (
+            result,
+            diagnostic,
+            destination,
+            zip_path,
+            stages[0],
+            stage_unlinks,
+            reservations,
+        )
+
+    def _assert_kept_reservation(self, zip_path, reservations):
+        self.assertEqual(len(reservations), 1)
+        self.assertTrue(os.path.samestat(zip_path.lstat(), reservations[0][1]))
+        self.assertEqual(zip_path.read_bytes(), b"")
+
+    def _assert_published_zip(self, zip_path):
+        with zipfile.ZipFile(zip_path) as archive:
+            self.assertEqual(archive.namelist(), ["export/", "export/SKILL.md"])
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read("export/SKILL.md"), b"# Example\n")
+
+    def test_zip_reservation_close_error_keeps_folder_and_empty_zip(self):
+        rc, error, folder, archive, stage, unlinks, reservations = (
+            self._run_zip_publication("reservation close")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Error: Reserved descriptor close failed", error)
+        self.assertIn(f"{archive} was left untouched by cleanup", error)
+        self.assertIn(f"Export kept: {folder}", error)
+        self._assert_kept_reservation(archive, reservations)
+        self.assertEqual(unlinks, [stage])
+        self.assertFalse(stage.exists())
+
+    def test_zip_interrupt_before_fallback_rename_keeps_reservation(self):
+        rc, error, folder, archive, stage, unlinks, reservations = (
+            self._run_zip_publication("before rename")
+        )
+        self.assertEqual(rc, 130)
+        self.assertIn("Download interrupted.", error)
+        self.assertIn(f"{archive} was left untouched by cleanup", error)
+        self.assertIn(f"Export kept: {folder}", error)
+        self._assert_kept_reservation(archive, reservations)
+        self.assertEqual(unlinks, [stage])
+        self.assertFalse(stage.exists())
+
+    def test_zip_interrupt_after_fallback_rename_never_unlinks_old_name(self):
+        for failure in ("after rename", "after rename reused"):
+            with (
+                self.subTest(failure=failure),
+                tempfile.TemporaryDirectory(dir=self.root) as case_root,
+                mock.patch.object(self, "root", Path(case_root)),
+            ):
+                rc, error, folder, archive, stage, unlinks, _ = (
+                    self._run_zip_publication(failure)
+                )
+                self.assertEqual(rc, 130)
+                self.assertIn("Download interrupted.", error)
+                self.assertIn(f"{archive} was left untouched by cleanup", error)
+                self.assertIn(f"Export kept: {folder}", error)
+                self.assertEqual(unlinks, [])
+                self._assert_published_zip(archive)
+                if failure == "after rename reused":
+                    self.assertEqual(stage.read_bytes(), b"unrelated staging name")
+                else:
+                    self.assertFalse(stage.exists())
+
+    def test_zip_primary_error_survives_staging_unlink_error(self):
+        rc, error, folder, archive, stage, unlinks, reservations = (
+            self._run_zip_publication("replace cleanup")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Error: Primary ZIP publication failure", error)
+        self.assertIn(
+            f"Could not clean ZIP staging file {stage}: Secondary staging unlink failure",
+            error,
+        )
+        self.assertIn(f"{archive} was left untouched by cleanup", error)
+        self.assertIn(f"Export kept: {folder}", error)
+        self._assert_kept_reservation(archive, reservations)
+        self.assertEqual(unlinks, [stage])
+        self._assert_published_zip(stage)
+
+    def test_zip_exclusive_reservation_refuses_post_preflight_conflict(self):
+        rc, error, _, archive, stage, unlinks, reservations = self._run_zip_publication(
+            "reservation conflict"
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("File exists", error)
+        self.assertIn(str(archive), error)
+        self.assertEqual(archive.read_bytes(), b"previous result")
+        self.assertEqual(reservations, [])
+        self.assertEqual(unlinks, [stage])
+        self.assertFalse(stage.exists())
+
+    def test_zip_link_success_with_unlink_error_reports_both_paths(self):
+        rc, error, folder, archive, stage, unlinks, _ = self._run_zip_publication(
+            "link cleanup"
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn(f"Error: Verified ZIP was published at {archive}", error)
+        self.assertIn(
+            f"could not be removed at {stage}: Secondary staging unlink failure",
+            error,
+        )
+        self.assertIn(f"Export kept: {folder}", error)
+        self.assertEqual(unlinks, [stage])
+        self.assertTrue(os.path.samefile(stage, archive))
+        self._assert_published_zip(archive)
 
     def test_git_metadata_is_excluded_but_git_source_files_remain(self):
         (self.directory / ".git").mkdir()

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT.parent / "github_download.py"
@@ -135,6 +136,31 @@ class LFSChecks(unittest.TestCase):
             / self.unselected.oid
         )
         self.assertFalse(missing_cache.exists())
+
+    def test_bare_smudge_preserves_reused_staging_path(self):
+        bare = self.make_bare("reused-staging")
+        destination = self.work / "restored-reused-staging.bin"
+        sentinel = b"reused staging path"
+        staging_paths = []
+        original_replace = Path.replace
+
+        def replace(source, target):
+            result = original_replace(source, target)
+            if Path(target) == destination:
+                # Simulate another writer claiming the old name after publication.
+                source.write_bytes(sentinel)
+                staging_paths.append(source)
+            return result
+
+        with patch.object(Path, "replace", replace):
+            hydrate_lfs_pointer(
+                bare, self.pointer, "selected.bin", destination, env=self.env
+            )
+
+        self.assertEqual(destination.read_bytes(), self.payload)
+        self.assertEqual(len(staging_paths), 1)
+        self.assertTrue(staging_paths[0].is_file())
+        self.assertEqual(staging_paths[0].read_bytes(), sentinel)
 
     def test_exclusion_and_skip_settings_cannot_leave_pointer(self):
         bare = self.make_bare("excluded")

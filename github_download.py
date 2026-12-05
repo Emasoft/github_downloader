@@ -227,10 +227,10 @@ def normalize_paths(paths):
     return normalized
 
 
-def github_authentication(url, use_gh):
-    """Return the clone URL and optional host-scoped credential settings."""
+def clone_url_for_authentication(url, use_gh):
+    """Check URL compatibility without looking up executables or credentials."""
     if not use_gh:
-        return url, []
+        return url
     parsed = urlsplit(url)
     if (
         parsed.scheme != "https"
@@ -243,10 +243,17 @@ def github_authentication(url, use_gh):
             "--use-gh requires an HTTPS github.com repository URL "
             "without embedded credentials."
         )
+    # Older gh versions do not recognize github.com:443 as github.com.
+    return parsed._replace(netloc="github.com").geturl()
+
+
+def github_authentication(url, use_gh):
+    """Return the clone URL and optional host-scoped credential settings."""
+    url = clone_url_for_authentication(url, use_gh)
+    if not use_gh:
+        return url, []
     if shutil.which("gh") is None:
         raise FileNotFoundError("--use-gh requires the GitHub CLI (gh) on PATH.")
-    # Older gh versions do not recognize github.com:443 as github.com.
-    url = parsed._replace(netloc="github.com").geturl()
     # Both settings share one credential scope. The helper name comes from
     # GH_CREDENTIAL_HELPER, keeping the emitted argv identical to the inline
     # literal while removing the staged-secret gate finding.
@@ -969,6 +976,19 @@ def check_destination_name_limits(destination):
             )
 
 
+def validated_destination(destination, checks):
+    """Prepare the output path without probing or changing the destination."""
+    destination = Path(destination).expanduser().absolute()
+    if checks:
+        check_destination_name_limits(destination)
+    return destination
+
+
+def archive_requested(no_zip, zip_only):
+    """Share ZIP precedence between preflight and final packaging."""
+    return zip_only or not no_zip
+
+
 def sweep_stale_workspaces(parent):
     """Remove workspace directories a killed run left behind.
 
@@ -1017,14 +1037,12 @@ def download_repo(
     if shutil.which("git") is None:
         raise FileNotFoundError("Git is required; install it and add it to PATH.")
     url, authentication = github_authentication(url, use_gh)
-    destination = Path(destination).expanduser().absolute()
-    if checks:
-        check_destination_name_limits(destination)
+    destination = validated_destination(destination, checks)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Destination already exists: {destination}")
     destination = destination.resolve()
     archive_path = destination.with_name(destination.name + ".zip")
-    if (zip_only or not no_zip) and (
+    if archive_requested(no_zip, zip_only) and (
         archive_path.exists() or archive_path.is_symlink()
     ):
         raise FileExistsError(f"ZIP destination already exists: {archive_path}")
@@ -1059,7 +1077,7 @@ def download_repo(
         if os.name == "nt":
             # Windows rename refuses any existing destination. It cannot replace
             # even an empty directory, unlike the POSIX reservation below.
-            os.rename(content, destination)
+            content.rename(destination)
         else:
             # The reservation exists only for the instant between mkdir and
             # the rename. A SIGTERM in that gap leaves an empty directory that
@@ -1069,7 +1087,7 @@ def download_repo(
             destination.mkdir()
             previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
-                os.replace(content, destination)
+                content.replace(destination)
             except BaseException:
                 # The rename failed, so the reservation is still empty; drop
                 # it rather than leaving a directory the next run cannot use.
@@ -1129,96 +1147,136 @@ def configure_console():
                 pass
 
 
-def main(argv=None):
-    configure_console()
-    arguments = list(sys.argv[1:] if argv is None else argv)
+CLI_EXAMPLE_URL = "https://github.com/OWNER/REPOSITORY.git"
+CLI_EXAMPLES = (
+    (
+        "One folder, keeping the folder and its ZIP",
+        (CLI_EXAMPLE_URL, "scripts"),
+    ),
+    (
+        "One folder, with a custom output name",
+        (CLI_EXAMPLE_URL, "src/my-package", "--output", "my-package"),
+    ),
+    (
+        "The whole repository at a tag, with a named output",
+        (CLI_EXAMPLE_URL, ".", "--branch", "v1.0.0", "--output", "release-1.0"),
+    ),
+    (
+        "Several paths at once, keeping only the ZIP",
+        (
+            CLI_EXAMPLE_URL,
+            "src/my-package",
+            "shared/examples",
+            "README.md",
+            "--zip-only",
+        ),
+    ),
+    (
+        "Several paths at once, with a named bundle",
+        (
+            CLI_EXAMPLE_URL,
+            "src/my-package",
+            "shared/examples",
+            "README.md",
+            "--output",
+            "project-bundle",
+        ),
+    ),
+    (
+        "A private repository through the gh credential helper",
+        (CLI_EXAMPLE_URL, "src/my-package", "--use-gh"),
+    ),
+    (
+        "A selected path containing a space",
+        (CLI_EXAMPLE_URL, "docs/Release notes.md"),
+    ),
+    (
+        "A selected path that starts with a dash",
+        ("--output", "out", "--no-zip", "--", CLI_EXAMPLE_URL, "-notes.txt"),
+    ),
+    ("One-time GitHub credential setup", ("--setup-git",)),
+)
+
+
+def render_examples(prog):
+    """Use the same literal argv for offline checks and copyable POSIX help."""
+    intro = "examples:\n  POSIX shell commands; replace OWNER/REPOSITORY with your repository."
+    return "\n\n".join(
+        [intro]
+        + [
+            f"  {title}:\n    {shlex.join((prog, *argv))}"
+            for title, argv in CLI_EXAMPLES
+        ]
+    )
+
+
+def build_parser(prog=None):
+    """Build the CLI parser without invoking any operational code."""
     parser = argparse.ArgumentParser(
+        prog=prog,
         usage=("%(prog)s [options] URL PATH [PATH ...]\n       %(prog)s --setup-git"),
         description=(
             "Copy the files and folders you name out of a Git repository into an\n"
-            "ordinary directory, plus a ZIP of the same content unless you turn it\n"
-            "off. Symlinks become real files, submodules are fetched at their\n"
-            "recorded commits, and Git LFS pointers become their contents.\n"
+            "ordinary directory and a ZIP by default. Symlinks become real files\n"
+            "or folders, submodules are fetched at their recorded commits, and\n"
+            "Git LFS pointers become their contents.\n"
             "\n"
             "The result is a content snapshot, not a clone: it has no .git\n"
             "directory, no history, no branches and no remote."
         ),
-        epilog=(
-            "examples:\n"
-            "  REPO below stands for a clone URL such as\n"
-            "  https://github.com/OWNER/REPOSITORY.git\n"
-            "\n"
-            "  One folder, keeping the folder and its ZIP:\n"
-            "    %(prog)s REPO src/my-package\n"
-            "\n"
-            "  The whole repository at a tag, with a named output:\n"
-            "    %(prog)s REPO . --branch v1.0.0 --output release-1.0\n"
-            "\n"
-            "  Several paths at once, keeping only the ZIP:\n"
-            "    %(prog)s REPO src/my-package shared/examples README.md --zip-only\n"
-            "\n"
-            "  A private repository through the gh credential helper:\n"
-            "    %(prog)s REPO src/my-package --use-gh\n"
-            "\n"
-            "  A selected path that starts with a dash:\n"
-            "    %(prog)s --output out --no-zip -- REPO -notes.txt\n"
-            "\n"
-            "  One-time GitHub credential setup:\n"
-            "    %(prog)s --setup-git\n"
-            "\n"
-            "paths and option values:\n"
-            "  Paths are literal and relative to the repository root; '.' selects the\n"
-            "  whole root. No quoting or escaping is interpreted here: the shell\n"
-            "  splits the command line first, so quote spaces and shell characters\n"
-            '  with your shell\'s own rules -- "docs/Release notes.md" in bash, zsh\n'
-            "  or PowerShell, 'docs/Release notes.md' in every shell. A quote that\n"
-            "  survives into a value is a literal character, not a delimiter.\n"
-            "\n"
-            "  Every option takes its value attached or separate, so\n"
-            '  "--output=DIR", "--output DIR", "-o DIR" and "-oDIR" all mean\n'
-            "  the same thing. A value that starts with '-' must be attached; as a\n"
-            "  separate word it is read as another option and refused. A path\n"
-            "  that starts with '-' goes after '--', which ends option parsing for\n"
-            "  the rest of the line. Long options are never abbreviated, and\n"
-            "  repeating a single-value option keeps only the last value.\n"
-            "\n"
-            "destination:\n"
-            "  An existing destination folder, file or symlink is never overwritten,\n"
-            "  and neither is an existing ZIP when one will be written. The download\n"
-            "  fails and names the occupied path, so pass a fresh --output or remove\n"
-            "  the previous result first. Missing parent folders of --output are\n"
-            "  created. With --no-zip no ZIP is written, so an existing DIR.zip is\n"
-            "  ignored. The name itself is checked against the 255-byte component\n"
-            "  limit as a folder and with its .zip suffix.\n"
-            "\n"
-            "portable filenames:\n"
-            "  The export is refused, before anything is written, for a name that\n"
-            "  no portable copy could hold: a component over 255 bytes, a control\n"
-            "  character, a trailing space or period, an invisible formatting\n"
-            "  character, or two names that collide when case-folded or Unicode-\n"
-            "  normalized. Line endings are never rewritten: each file keeps the\n"
-            "  terminators stored in Git, CRLF and mixed included.\n"
-            "\n"
-            "\n"
-            "requirements:\n"
-            "  Git on PATH, and network access to the repository. gh is needed only\n"
-            "  for --use-gh and --setup-git. git-lfs is needed only when the selected\n"
-            "  content uses LFS; without it that download fails.\n"
-            "\n"
-            "  Each download first checks GitHub CLI login and Git's credential-helper\n"
-            "  configuration. A missing or unverifiable setup prints an advisory\n"
-            "  reminder to run --setup-git and then continues anyway.\n"
-            "\n"
-            "exit codes:\n"
-            "  0    success.\n"
-            "  1    failure: Git error, unresolvable content, unsupported filename,\n"
-            "       missing git-lfs, occupied destination, or a ZIP that failed\n"
-            "       verification. The diagnostic is on stderr.\n"
-            "  2    invalid command line.\n"
-            "  130  interrupted with Ctrl-C."
-        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
+    )
+    parser.epilog = render_examples(parser.prog) + (
+        "\n\npaths and option values:\n"
+        "  Paths are relative to the repository root; '.' selects the whole root.\n"
+        "  Both slash and backslash separate path components. The downloader\n"
+        "  does not expand globs or strip quotes that survive shell parsing.\n"
+        "  Quote spaces and shell characters according to your shell's rules.\n"
+        "\n"
+        "  Options that take values accept attached or separate values:\n"
+        "  --output=DIR, --output DIR, -o DIR and -oDIR are equivalent. To\n"
+        "  avoid ambiguity with an option, attach dash-prefixed values (e.g.\n"
+        "  --output=-out). For a dash-prefixed path, put all options first,\n"
+        "  then --, then the URL and paths. Long options are never abbreviated;\n"
+        "  repeating a single-value option keeps only the last value.\n"
+        "\n"
+        "destination:\n"
+        "  The destination folder must not exist. When a ZIP is requested, an\n"
+        "  occupied ZIP path is refused at preflight and initial publication.\n"
+        "  Without hard links, ZIP publication reserves the name first\n"
+        "  and replaces the reservation in a separate step. If ZIP creation,\n"
+        "  publication or staging cleanup fails, use the retained folder or\n"
+        "  retry with a fresh --output.\n"
+        "  Missing parent folders are created. With --no-zip alone, an existing\n"
+        "  DIR.zip is ignored; --zip-only takes precedence.\n"
+        "  With checks enabled, both the folder name and the name with .zip\n"
+        "  appended must fit the 255-byte limit, even if no ZIP will be written.\n"
+        "\n"
+        "portable filenames:\n"
+        "  With checks enabled, the export rejects components over 255 bytes,\n"
+        "  invisible formatting characters, disallowed control characters and\n"
+        "  case-folding or Unicode-normalization filename collisions. On Windows,\n"
+        "  a trailing space or period is also rejected; a successful POSIX export\n"
+        "  preserves and reports names with those endings. Line endings are kept\n"
+        "  as stored in Git, including CRLF and mixed endings.\n"
+        "\n"
+        "requirements:\n"
+        "  Git on PATH and access to the repository (network access for remote\n"
+        "  repositories). gh is required for --use-gh and --setup-git. git-lfs\n"
+        "  is required when the selected content uses Git LFS.\n"
+        "\n"
+        "  Each download first checks GitHub CLI login and Git's credential-helper\n"
+        "  configuration. A missing or unverifiable setup prints an advisory\n"
+        "  reminder to run --setup-git and then continues anyway.\n"
+        "\n"
+        "exit codes:\n"
+        "  0    success.\n"
+        "  1    failure: Git error, unresolvable content, unsupported filename,\n"
+        "       missing git-lfs, occupied destination, or a ZIP that failed\n"
+        "       verification. The diagnostic is on stderr.\n"
+        "  2    invalid command line.\n"
+        "  130  interrupted with Ctrl-C."
     )
     parser.add_argument(
         "--version",
@@ -1232,7 +1290,7 @@ def main(argv=None):
         "url",
         nargs="?",
         metavar="URL",
-        help="Clone URL of the repository: HTTPS or SSH",
+        help="Git repository source, e.g. an HTTPS or SSH URL or a local path",
     )
     download.add_argument(
         "paths",
@@ -1264,10 +1322,9 @@ def main(argv=None):
         "--use-gh",
         action="store_true",
         help=(
-            "Use gh as the HTTPS credential helper for github.com in this download; "
-            "needed only for private repositories when gh is your credential source. "
-            "Requires gh on PATH and an https://github.com URL without embedded "
-            "credentials; any other URL is rejected"
+            "Use gh as the HTTPS credential helper for github.com in this download. "
+            "Requires gh on PATH and an https://github.com URL with no embedded "
+            "credentials and either no port or port 443"
         ),
     )
     archive = parser.add_argument_group(
@@ -1288,10 +1345,9 @@ def main(argv=None):
         "--no-checks",
         action="store_true",
         help=(
-            "Skip the portable-filename checks and the destination-name limit. "
-            "Use only when you know where the content is going: a name this "
-            "rejects may write here and still fail to copy to Windows, and a "
-            "collision then fails mid-write instead of up front"
+            "Skip export-plan filename checks and the destination-name limit. "
+            "Explicitly selected paths still undergo filename validation. "
+            "A destination that cannot hold the exported names may fail during writing"
         ),
     )
     setup = parser.add_argument_group(
@@ -1302,6 +1358,14 @@ def main(argv=None):
         action="store_true",
         help="Run GitHub login and Git credential setup; must be used alone",
     )
+    return parser
+
+
+def parse_cli_args(argv, *, parser=None):
+    """Parse and validate argv without entering setup or download code."""
+    arguments = list(argv)
+    if parser is None:
+        parser = build_parser()
     option_arguments = (
         arguments[: arguments.index("--")] if "--" in arguments else arguments
     )
@@ -1314,6 +1378,82 @@ def main(argv=None):
         parser.error(
             "a repository URL and at least one path are required unless --setup-git is used"
         )
+    return args
+
+
+def validate_cli_examples():
+    """Check every example against independent expectations without I/O."""
+    parser = build_parser(prog="github_download.py")
+    # These are the documented results, not an interpretation of the flags
+    # in CLI_EXAMPLES: a valid command can still do the wrong thing.
+    folder = (("src", "my-package"),)
+    several = (*folder, ("shared", "examples"), ("README.md",))
+    downloads = (
+        (None, "github-download", (("scripts",),), "folder+zip", "git"),
+        (None, "my-package", folder, "folder+zip", "git"),
+        ("v1.0.0", "release-1.0", ((),), "folder+zip", "git"),
+        (None, "github-download", several, "zip-only", "git"),
+        (None, "project-bundle", several, "folder+zip", "git"),
+        (None, "github-download", folder, "folder+zip", "gh"),
+        (
+            None,
+            "github-download",
+            (("docs", "Release notes.md"),),
+            "folder+zip",
+            "git",
+        ),
+        (None, "out", (("-notes.txt",),), "folder", "git"),
+    )
+    expected = [
+        (ref, Path.cwd() / destination, paths, mode, auth, CLI_EXAMPLE_URL, True)
+        for ref, destination, paths, mode, auth in downloads
+    ] + [(None, None, (), "setup", None, None, None)]
+    if len(CLI_EXAMPLES) != len(expected):
+        raise ValueError(
+            f"Expected {len(expected)} CLI examples, got {len(CLI_EXAMPLES)}"
+        )
+
+    fields = ("ref", "destination", "paths", "mode", "auth", "URL", "checks")
+    for (title, argv), intent in zip(CLI_EXAMPLES, expected):
+        try:
+            args = parse_cli_args(argv, parser=parser)
+            if args.setup_git:
+                actual = (None, None, (), "setup", None, None, None)
+            else:
+                mode = "folder"
+                if archive_requested(args.no_zip, args.zip_only):
+                    mode = "zip-only" if args.zip_only else "folder+zip"
+                checks = not args.no_checks
+                actual = (
+                    args.branch,
+                    validated_destination(args.output, checks),
+                    tuple(normalize_paths(args.paths)),
+                    mode,
+                    "gh" if args.use_gh else "git",
+                    clone_url_for_authentication(args.url, args.use_gh),
+                    checks,
+                )
+            for field, got, wanted in zip(fields, actual, intent):
+                if got != wanted:
+                    raise ValueError(f"{field}: expected {wanted!r}, got {got!r}")
+        except (SystemExit, DownloadError, OSError, ValueError) as error:
+            raise ValueError(f"Invalid CLI example {title!r}: {error}") from error
+
+    for flags in (("--zip-only", "--no-zip"), ("--no-zip", "--zip-only")):
+        args = parse_cli_args((CLI_EXAMPLE_URL, ".", *flags), parser=parser)
+        if not (
+            args.zip_only
+            and args.no_zip
+            and archive_requested(args.no_zip, args.zip_only)
+        ):
+            raise ValueError(
+                f"--zip-only must override --no-zip in this order: {flags}"
+            )
+
+
+def main(argv=None):
+    configure_console()
+    args = parse_cli_args(sys.argv[1:] if argv is None else argv)
     try:
         if args.setup_git:
             setup_github()
@@ -1488,7 +1628,10 @@ def check_github_setup(script_name=None):
 
 
 def create_zip(destination, file_modes=None):
-    """Create and verify a sibling ZIP without overwriting an existing file."""
+    """Verify a sibling ZIP and publish via a hard link or exclusive reservation.
+
+    On the fallback, replacing the reservation is a separate operation.
+    """
     destination = Path(destination).absolute()
     if destination.is_symlink() or not destination.is_dir():
         raise ValueError(f"Expected a completed, ordinary directory: {destination}")
@@ -1502,6 +1645,7 @@ def create_zip(destination, file_modes=None):
     os.close(descriptor)
     temporary_path = Path(temporary_name)
     expected_members = []
+    replace_attempted = False
 
     def fail_walk(error):
         raise error
@@ -1575,14 +1719,15 @@ def create_zip(destination, file_modes=None):
                         shutil.copyfileobj(source, output, length=1024 * 1024)
                     expected_members.append(member)
 
-        with zipfile.ZipFile(temporary_path, "r") as archive:
-            if archive.namelist() != expected_members:
-                raise OSError("ZIP verification failed: its file list changed.")
-            bad_member = archive.testzip()
-            if bad_member is not None:
-                raise OSError(f"ZIP verification failed for {bad_member!r}.")
         with temporary_path.open("r+b") as completed:
+            with zipfile.ZipFile(completed, "r") as archive:
+                if archive.namelist() != expected_members:
+                    raise OSError("ZIP verification failed: its file list changed.")
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    raise OSError(f"ZIP verification failed for {bad_member!r}.")
             os.fsync(completed.fileno())
+            verified_stage = os.fstat(completed.fileno())
 
         # A hard link publishes the verified archive without overwriting a
         # concurrent file. Filesystems without hard links need a reservation
@@ -1595,15 +1740,54 @@ def create_zip(destination, file_modes=None):
             reservation = os.open(
                 archive_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
             )
-            os.close(reservation)
             try:
-                os.replace(temporary_path, archive_path)
+                os.close(reservation)
+                replace_attempted = True
+                temporary_path.replace(archive_path)
+                temporary_path = None
             except BaseException:
-                archive_path.unlink(missing_ok=True)
+                # The destination may no longer be our reservation.
+                try:
+                    print(
+                        "ZIP publication failed or was interrupted. "
+                        f"{archive_path} was left untouched by cleanup and may be empty or "
+                        f"incomplete; do not treat it as a completed ZIP. Export kept: {destination}",
+                        file=sys.stderr,
+                    )
+                except OSError:
+                    pass
                 raise
-        return archive_path
-    finally:
-        temporary_path.unlink(missing_ok=True)
+            return archive_path
+    except BaseException:
+        if temporary_path is not None:
+            try:
+                # A rename may have succeeded before raising. Check the old
+                # name before unlinking; this is not an atomic ownership check.
+                if not replace_attempted or os.path.samestat(
+                    temporary_path.lstat(), verified_stage
+                ):
+                    temporary_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                try:
+                    print(
+                        f"Could not clean ZIP staging file {temporary_path}: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+                except OSError:
+                    pass
+        raise
+
+    try:
+        temporary_path.unlink()
+    except OSError as cleanup_error:
+        raise OSError(
+            f"Verified ZIP was published at {archive_path}, but its staging file "
+            f"could not be removed at {temporary_path}: {cleanup_error}. "
+            f"Export kept: {destination}"
+        ) from cleanup_error
+    return archive_path
 
 
 def clear_read_only_and_retry(function, path, exception):
@@ -1620,7 +1804,7 @@ def clear_read_only_and_retry(function, path, exception):
 
 def package_download(destination, no_zip=False, zip_only=False, file_modes=None):
     """ZIP by default; remove the exported directory only after verification."""
-    if no_zip and not zip_only:
+    if not archive_requested(no_zip, zip_only):
         return None
     archive_path = create_zip(destination, file_modes=file_modes)
     if zip_only:
@@ -1797,8 +1981,10 @@ def hydrate_lfs_pointer(
         if permissions is not None:
             temporary.chmod(permissions)
         temporary.replace(destination)
+        temporary = None
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return size
 
 

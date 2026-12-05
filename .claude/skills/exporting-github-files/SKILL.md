@@ -5,33 +5,20 @@ description: Use when exporting selected files or folders from a Git repository 
 
 # Exporting GitHub files
 
-Run this command from the repository checkout to use the checkout’s script with locked dependencies:
+From the repository checkout, prefix the examples below with
+`uv run --locked python` followed by a space.
 
-```text
-uv run --locked python github_download.py REPO src/my-package
-```
+## CLI help
 
-## Quick usage notes
-
-- `--zip-only` wins over `--no-zip` in either order: only the ZIP survives.
-- A path that starts with a dash must follow `--`, which ends option parsing. The URL may
-  come before or after `--`, but the selected paths come last. Put every option and its value
-  before `--`, so only the URL and the selected paths remain after it:
-  `uv run --locked python github_download.py --output out -- REPO -notes.txt`.
-- The help block below is the verbatim output from the checkout’s script, captured as a snapshot
-  with `COLUMNS=100`. Help text can drift between versions: for live guidance run
-  `uv run --locked python github_download.py --help` and trust its output over this block.
-
-## Verbatim help output (COLUMNS=100)
-
+<!-- BEGIN GENERATED CLI HELP -->
 ```text
 usage: github_download.py [options] URL PATH [PATH ...]
        github_download.py --setup-git
 
 Copy the files and folders you name out of a Git repository into an
-ordinary directory, plus a ZIP of the same content unless you turn it
-off. Symlinks become real files, submodules are fetched at their
-recorded commits, and Git LFS pointers become their contents.
+ordinary directory and a ZIP by default. Symlinks become real files
+or folders, submodules are fetched at their recorded commits, and
+Git LFS pointers become their contents.
 
 The result is a content snapshot, not a clone: it has no .git
 directory, no history, no branches and no remote.
@@ -43,17 +30,16 @@ options:
 download arguments:
   Export content from a repository.
 
-  URL               Clone URL of the repository: HTTPS or SSH
+  URL               Git repository source, e.g. an HTTPS or SSH URL or a local path
   PATH              Literal repository-relative files/folders; '.' selects the repository root
   -o, --output DIR  Destination folder, which must not exist yet; its parent folders are created,
                     and the ZIP is DIR.zip (default: github-download)
   -b, --branch REF  Branch or tag to read; the repository default branch when omitted. A tag
                     exports the content recorded at that tag, not the current tip of the branch it
                     may point to
-  --use-gh          Use gh as the HTTPS credential helper for github.com in this download; needed
-                    only for private repositories when gh is your credential source. Requires gh
-                    on PATH and an https://github.com URL without embedded credentials; any other
-                    URL is rejected
+  --use-gh          Use gh as the HTTPS credential helper for github.com in this download.
+                    Requires gh on PATH and an https://github.com URL with no embedded credentials
+                    and either no port or port 443
 
 archive options:
   Choose what is left on disk.
@@ -61,10 +47,9 @@ archive options:
   --no-zip          Keep the folder without creating a ZIP
   --zip-only        Keep only the ZIP; the folder is removed only after the ZIP verifies.
                     Overrides --no-zip in either order
-  --no-checks       Skip the portable-filename checks and the destination-name limit. Use only
-                    when you know where the content is going: a name this rejects may write here
-                    and still fail to copy to Windows, and a collision then fails mid-write
-                    instead of up front
+  --no-checks       Skip export-plan filename checks and the destination-name limit. Explicitly
+                    selected paths still undergo filename validation. A destination that cannot
+                    hold the exported names may fail during writing
 
 GitHub setup:
   Configure Git credentials once; not a download.
@@ -72,64 +57,72 @@ GitHub setup:
   --setup-git       Run GitHub login and Git credential setup; must be used alone
 
 examples:
-  REPO below stands for a clone URL such as
-  https://github.com/OWNER/REPOSITORY.git
+  POSIX shell commands; replace OWNER/REPOSITORY with your repository.
 
   One folder, keeping the folder and its ZIP:
-    github_download.py REPO src/my-package
+    github_download.py https://github.com/OWNER/REPOSITORY.git scripts
+
+  One folder, with a custom output name:
+    github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package --output my-package
 
   The whole repository at a tag, with a named output:
-    github_download.py REPO . --branch v1.0.0 --output release-1.0
+    github_download.py https://github.com/OWNER/REPOSITORY.git . --branch v1.0.0 --output release-1.0
 
   Several paths at once, keeping only the ZIP:
-    github_download.py REPO src/my-package shared/examples README.md --zip-only
+    github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package shared/examples README.md --zip-only
+
+  Several paths at once, with a named bundle:
+    github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package shared/examples README.md --output project-bundle
 
   A private repository through the gh credential helper:
-    github_download.py REPO src/my-package --use-gh
+    github_download.py https://github.com/OWNER/REPOSITORY.git src/my-package --use-gh
+
+  A selected path containing a space:
+    github_download.py https://github.com/OWNER/REPOSITORY.git 'docs/Release notes.md'
 
   A selected path that starts with a dash:
-    github_download.py --output out --no-zip -- REPO -notes.txt
+    github_download.py --output out --no-zip -- https://github.com/OWNER/REPOSITORY.git -notes.txt
 
   One-time GitHub credential setup:
     github_download.py --setup-git
 
 paths and option values:
-  Paths are literal and relative to the repository root; '.' selects the
-  whole root. No quoting or escaping is interpreted here: the shell
-  splits the command line first, so quote spaces and shell characters
-  with your shell's own rules -- "docs/Release notes.md" in bash, zsh
-  or PowerShell, 'docs/Release notes.md' in every shell. A quote that
-  survives into a value is a literal character, not a delimiter.
+  Paths are relative to the repository root; '.' selects the whole root.
+  Both slash and backslash separate path components. The downloader
+  does not expand globs or strip quotes that survive shell parsing.
+  Quote spaces and shell characters according to your shell's rules.
 
-  Every option takes its value attached or separate, so
-  "--output=DIR", "--output DIR", "-o DIR" and "-oDIR" all mean
-  the same thing. A value that starts with '-' must be attached; as a
-  separate word it is read as another option and refused. A path
-  that starts with '-' goes after '--', which ends option parsing for
-  the rest of the line. Long options are never abbreviated, and
+  Options that take values accept attached or separate values:
+  --output=DIR, --output DIR, -o DIR and -oDIR are equivalent. To
+  avoid ambiguity with an option, attach dash-prefixed values (e.g.
+  --output=-out). For a dash-prefixed path, put all options first,
+  then --, then the URL and paths. Long options are never abbreviated;
   repeating a single-value option keeps only the last value.
 
 destination:
-  An existing destination folder, file or symlink is never overwritten,
-  and neither is an existing ZIP when one will be written. The download
-  fails and names the occupied path, so pass a fresh --output or remove
-  the previous result first. Missing parent folders of --output are
-  created. With --no-zip no ZIP is written, so an existing DIR.zip is
-  ignored. The name itself is checked against the 255-byte component
-  limit as a folder and with its .zip suffix.
+  The destination folder must not exist. When a ZIP is requested, an
+  occupied ZIP path is refused at preflight and initial publication.
+  Without hard links, ZIP publication reserves the name first
+  and replaces the reservation in a separate step. If ZIP creation,
+  publication or staging cleanup fails, use the retained folder or
+  retry with a fresh --output.
+  Missing parent folders are created. With --no-zip alone, an existing
+  DIR.zip is ignored; --zip-only takes precedence.
+  With checks enabled, both the folder name and the name with .zip
+  appended must fit the 255-byte limit, even if no ZIP will be written.
 
 portable filenames:
-  The export is refused, before anything is written, for a name that
-  no portable copy could hold: a component over 255 bytes, a control
-  character, a trailing space or period, an invisible formatting
-  character, or two names that collide when case-folded or Unicode-
-  normalized. Line endings are never rewritten: each file keeps the
-  terminators stored in Git, CRLF and mixed included.
+  With checks enabled, the export rejects components over 255 bytes,
+  invisible formatting characters, disallowed control characters and
+  case-folding or Unicode-normalization filename collisions. On Windows,
+  a trailing space or period is also rejected; a successful POSIX export
+  preserves and reports names with those endings. Line endings are kept
+  as stored in Git, including CRLF and mixed endings.
 
 requirements:
-  Git on PATH, and network access to the repository. gh is needed only
-  for --use-gh and --setup-git. git-lfs is needed only when the selected
-  content uses LFS; without it that download fails.
+  Git on PATH and access to the repository (network access for remote
+  repositories). gh is required for --use-gh and --setup-git. git-lfs
+  is required when the selected content uses Git LFS.
 
   Each download first checks GitHub CLI login and Git's credential-helper
   configuration. A missing or unverifiable setup prints an advisory
@@ -143,3 +136,4 @@ exit codes:
   2    invalid command line.
   130  interrupted with Ctrl-C.
 ```
+<!-- END GENERATED CLI HELP -->

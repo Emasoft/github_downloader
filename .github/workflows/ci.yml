@@ -40,6 +40,10 @@ jobs:
         run: uv run --locked ruff format --check github_download.py
       - name: CLI help smoke check
         run: uv run --locked python github_download.py --help
+      - name: Check generated CLI documentation
+        run: uv run --locked --offline python -B -m scripts.sync_cli_docs --check
+      - name: Validate CLI examples
+        run: uv run --locked --offline python -B -c "from github_download import validate_cli_examples; validate_cli_examples()"
       - name: Install git-cliff (Ubuntu only)
         if: runner.os == 'Linux'
         shell: bash
