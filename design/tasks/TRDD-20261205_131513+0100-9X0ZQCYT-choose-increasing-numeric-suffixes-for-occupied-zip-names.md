@@ -4,7 +4,7 @@ title: Choose increasing numeric suffixes for occupied ZIP names
 column: todo
 status: tasked
 created: 2026-12-05T13:15:13+0100
-updated: 2026-12-05T13:15:13+0100
+updated: 2026-12-05T13:29:39+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: feature
@@ -24,3 +24,9 @@ User directive: if the zip file already exists, just add a numeric increasing su
 ## Approval log
 
 - 2026-12-05T13:15:13+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+
+## User decisions
+
+Accept safe failure
+if it can making a damn zip file it should just print the reason and exits with error. but truncating the zip file name is not an issue. the thing that should not be truncated are the names of the folders and of the files inside the zip (unless they are trimmed due to the file system limitations).
+Safe failure applies only when neither hard links nor atomic no-replace rename works on the destination filesystem.
