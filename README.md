@@ -49,7 +49,7 @@ still need **Git**; `gh` and `git-lfs` stay optional exactly as under
 ```bash
 mkdir -p ~/.local/bin
 curl -fsSL -o ~/.local/bin/github_download \
-  https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.1/github_download.py
+  https://raw.githubusercontent.com/Emasoft/github_downloader/v1.0.0/github_download.py
 chmod +x ~/.local/bin/github_download
 ```
 
@@ -73,7 +73,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
 $Bin = "$HOME\.local\bin"
 New-Item -ItemType Directory -Force $Bin | Out-Null
 Invoke-WebRequest -UseBasicParsing -OutFile "$Bin\github_download.py" `
-  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v0.2.1/github_download.py
+  -Uri https://raw.githubusercontent.com/Emasoft/github_downloader/v1.0.0/github_download.py
 [Environment]::SetEnvironmentVariable(
   "Path", "$([Environment]::GetEnvironmentVariable('Path','User'));$Bin", "User")
 ```
@@ -85,17 +85,17 @@ place a small launcher of your own — this README does not assume Windows
 resolves an extensionless file.
 
 Both snippets download the `github_download.py` file that sits at the root of
-the `v0.2.1` tag, not a built artifact or a release attachment.
+the `v1.0.0` tag, not a built artifact or a release attachment.
 
-**The URL is pinned to a release.** Change `v0.2.1` in the URL to a newer tag
+**The URL is pinned to a release.** Change `v1.0.0` in the URL to a newer tag
 to upgrade; the [releases page](https://github.com/Emasoft/github_downloader/releases)
 lists them. Do not use `main`, which changes without notice.
 
-**Check the download** (optional) — the published `v0.2.1` file has this
+**Check the download** (optional) — the published `v1.0.0` file has this
 SHA-256:
 
 ```
-2097545c92fcafb3adecdf744965a9ff6d4b330fbdc302bada6941a7c8c0fd9f
+c5ac9e8d382e0dfd82a5193ed1e73bf1187f5c0047cf5422a60cfd3ed52422a3
 ```
 
 ```bash
