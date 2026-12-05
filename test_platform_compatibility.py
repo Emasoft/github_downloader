@@ -413,7 +413,8 @@ class AtomicWriteTests(unittest.TestCase):
                 output.write(b"#!/bin/sh\n")
 
             subject.create_file_atomically(target, 0o755, fill)
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
             self.assertEqual(target.read_bytes(), b"#!/bin/sh\n")
             self.assertEqual(list(Path(temporary).iterdir()), [target])
 

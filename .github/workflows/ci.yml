@@ -40,21 +40,85 @@ jobs:
         run: uv run --locked ruff format --check github_download.py
       - name: CLI help smoke check
         run: uv run --locked python github_download.py --help
+      - name: Install git-cliff (Ubuntu only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh --version
+          git lfs version
+          dir="$(mktemp -d "$RUNNER_TEMP/git-cliff.XXXXXX")"
+          curl --fail --silent --show-error --location \
+            --connect-timeout 10 \
+            --max-time 60 \
+            --output "$dir/git-cliff.tar.gz" \
+            https://github.com/orhun/git-cliff/releases/download/v2.14.2/git-cliff-2.14.2-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' 24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4 "$dir/git-cliff.tar.gz" \
+            | sha256sum --check -
+          tar --extract --gzip --file "$dir/git-cliff.tar.gz" --directory "$dir" \
+            --strip-components=1 git-cliff-2.14.2/git-cliff
+          version="$("$dir/git-cliff" --version)"
+          test "$version" = "git-cliff 2.14.2"
+          printf '%s\n' "$dir" >> "$GITHUB_PATH"
       - name: Portable offline unit tests
         shell: bash
         run: |
           uv run --locked --offline python -c '
           import sys
           import unittest
+          from pathlib import Path
 
           names = sys.argv[1:]
           if not names:
               sys.exit("No unittest suites selected")
 
+          linux_only = {
+              "test_github_download",
+              "resolver_checks.test_resolved_download",
+              "lfs_checks.test_lfs_candidate",
+              "test_version_gate",
+          }
+          if sys.platform.startswith("linux"):
+              # The resolver test imports its sibling module fixtures absolutely.
+              sys.path.insert(0, str(Path("resolver_checks").resolve()))
+
+          windows_exclusions = {
+              "test_platform_compatibility.LineEndingTests.test_no_checks_skips_every_validation_layer": "Windows does not preserve trailing spaces or periods in filenames",
+              "test_platform_compatibility.AtomicWriteTests.test_zip_records_the_directory_mode_from_disk": "Windows has no POSIX mode bits",
+              "test_platform_compatibility.AtomicWriteTests.test_the_mode_is_applied_before_the_rename": "Windows has no POSIX mode bits",
+              "test_setup_archive_parts.ArchiveTests.test_unresolved_symlink_is_not_silently_skipped": "Windows may require symlink creation privileges",
+              "tests.test_pathlib_gate.PathlibGateTests.test_rename_gets_no_allowance_with_rename_detection_enabled": "Windows does not support newlines in filenames",
+          }
+          excluded = windows_exclusions if sys.platform == "win32" else {}
+          matched = set()
+
+          def flatten(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from flatten(item)
+                  else:
+                      yield item
+
           failed = False
+          selected_names = []
           for name in names:
-              suite = unittest.defaultTestLoader.loadTestsFromName(name)
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if name in linux_only and not sys.platform.startswith("linux"):
+                  print(f"{name}: skipped suite, Linux-only coverage", file=sys.stderr)
+                  continue
+              selected_names.append(name)
+          if not selected_names:
+              print("No platform-applicable unittest suites selected", file=sys.stderr)
+              failed = True
+          for name in selected_names:
+              tests = list(flatten(unittest.defaultTestLoader.loadTestsFromName(name)))
+              selected = []
+              for test in tests:
+                  if test.id() in excluded:
+                      matched.add(test.id())
+                      print(f"{test.id()}: excluded, {excluded[test.id()]}")
+                      continue
+                  selected.append(test)
+              result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
               # Check each suite so a populated suite cannot mask an empty one.
               if result.testsRun == 0 or result.skipped:
                   print(f"{name}: expected at least one test and no skips; "
@@ -62,9 +126,20 @@ jobs:
                   failed = True
               if not result.wasSuccessful():
                   failed = True
+
+          stale = set(excluded) - matched
+          if stale:
+              for test_id in sorted(stale):
+                  print(f"{test_id}: stale exclusion, the test no longer exists", file=sys.stderr)
+              failed = True
+
           sys.exit(failed)
           ' \
-            test_platform_compatibility.PlatformCompatibilityTests \
-            test_setup_archive_parts.SetupTests \
-            test_setup_archive_parts.CommandLineTests \
-            tests.test_secret_gate
+            test_platform_compatibility \
+            test_setup_archive_parts \
+            tests.test_pathlib_gate \
+            tests.test_secret_gate \
+            test_version_gate \
+            test_github_download \
+            resolver_checks.test_resolved_download \
+            lfs_checks.test_lfs_candidate
