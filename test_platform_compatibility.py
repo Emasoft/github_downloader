@@ -76,33 +76,21 @@ class PlatformCompatibilityTests(unittest.TestCase):
             directory = Path(temporary) / "skill"
             directory.mkdir()
             (directory / "data").write_bytes(b"Payload")
-            original_open = Path.open
             original_fsync = os.fsync
-            modes = {}
-            checked = []
-
-            @contextlib.contextmanager
-            def tracked_open(path, mode="r", *args, **kwargs):
-                # The real create_zip uses Path.open in a `with` statement, so
-                # the spy yields a handle from inside its own `with` block and
-                # closes it in finally: no descriptor outlives the test.
-                with original_open(path, mode, *args, **kwargs) as handle:
-                    modes[handle.fileno()] = mode
-                    yield handle
+            checked = 0
 
             def require_writable(descriptor):
-                mode = modes[descriptor]
-                self.assertTrue("+" in mode or "w" in mode or "a" in mode, mode)
-                checked.append(mode)
+                nonlocal checked
+                # A same-size truncate requires write access without changing the ZIP.
+                os.ftruncate(descriptor, os.fstat(descriptor).st_size)
+                checked += 1
                 return original_fsync(descriptor)
 
-            with (
-                mock.patch.object(Path, "open", tracked_open),
-                mock.patch.object(subject.os, "fsync", require_writable),
-            ):
+            with mock.patch.object(subject.os, "fsync", require_writable):
                 archive_path = subject.create_zip(directory)
-            self.assertTrue(archive_path.is_file())
-            self.assertEqual(checked, ["r+b"])
+            self.assertEqual(checked, 1)
+            with zipfile.ZipFile(archive_path) as archive:
+                self.assertEqual(archive.read("skill/data"), b"Payload")
 
     def test_setup_reminder_uses_the_running_interpreter(self):
         output = io.StringIO()
@@ -234,10 +222,10 @@ class InvisibleNameTests(unittest.TestCase):
     def test_destination_name_limit_is_checked_before_any_work(self):
         with self.assertRaises(ValueError):
             subject.check_destination_name_limits(Path("/tmp") / ("d" * 256))
-        # A legal folder name whose ".zip" sibling would not fit is refused too.
-        with self.assertRaises(ValueError):
-            subject.check_destination_name_limits(Path("/tmp") / ("z" * 253))
-        subject.check_destination_name_limits(Path("/tmp") / ("z" * 251))
+        # Folder components and ZIP filename stems have separate byte budgets.
+        for size in (253, 255):
+            with self.subTest(size=size):
+                subject.check_destination_name_limits(Path("/tmp") / ("z" * size))
 
 
 class LineEndingTests(unittest.TestCase):
