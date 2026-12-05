@@ -584,6 +584,10 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 0)
         text = output.getvalue()
         flat = " ".join(text.split())
+        sections = re.split(r"(?m)^examples:[ \t]*$", text, maxsplit=1)
+        self.assertEqual(len(sections), 2, "help is missing the examples: heading")
+        # The epilog can wrap illustrative option spellings onto their own lines.
+        declarations = sections[0]
         for option in (
             "--output",
             "--branch",
@@ -593,22 +597,32 @@ class CommandLineTests(unittest.TestCase):
             "--setup-git",
             "--version",
         ):
-            definitions = re.findall(rf"(?m)^  (-\w, )?{re.escape(option)}\b", text)
+            definitions = re.findall(
+                rf"(?m)^  (-\w, )?{re.escape(option)}\b", declarations
+            )
             self.assertEqual(len(definitions), 1, option)
         # Whitespace-collapsed assertions: argparse re-wraps the option helps
         # and the fixed-width epilog still breaks inside a phrase, so the
         # rendered line break falls wherever the terminal width puts it.
         self.assertIn("(default: github-download)", flat)
         self.assertIn("repository default branch when omitted", flat)
-        self.assertIn("Missing parent folders of --output are created", flat)
-        self.assertIn("an existing DIR.zip is ignored", flat)
-        self.assertIn("git-lfs is needed only when the selected content uses LFS", flat)
-        self.assertIn("URL is rejected", flat)
+        self.assertIn("Missing parent folders are created", flat)
+        self.assertIn("With --no-zip alone, an existing DIR.zip is ignored", flat)
+        self.assertIn(
+            "git-lfs is required only when the selected content uses Git LFS", flat
+        )
+        self.assertIn(
+            "Requires gh on PATH and an https://github.com URL with no embedded "
+            "credentials and either no port or port 443",
+            flat,
+        )
         self.assertIn("advisory reminder to run --setup-git", flat)
-        self.assertIn('-o DIR" and "-oDIR" all mean the same thing', flat)
+        self.assertIn(
+            "--output=DIR, --output DIR, -o DIR and -oDIR are equivalent", flat
+        )
         self.assertIn("Long options are never abbreviated", flat)
         self.assertIn("a trailing space or period", flat)
-        self.assertIn("Line endings are never rewritten", flat)
+        self.assertIn("Line endings are kept as stored in Git", flat)
         self.assertIn("130 interrupted with Ctrl-C.", flat)
 
     def test_normal_mode_prints_advisory_and_continues(self):

@@ -265,7 +265,7 @@ portable filenames:
 requirements:
   Git on PATH and access to the repository (network access for remote
   repositories). gh is required for --use-gh and --setup-git. git-lfs
-  is required when the selected content uses Git LFS.
+  is required only when the selected content uses Git LFS.
 
   Each download first checks GitHub CLI login and Git's credential-helper
   configuration. A missing or unverifiable setup prints an advisory

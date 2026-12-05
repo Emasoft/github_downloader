@@ -1264,7 +1264,7 @@ def build_parser(prog=None):
         "requirements:\n"
         "  Git on PATH and access to the repository (network access for remote\n"
         "  repositories). gh is required for --use-gh and --setup-git. git-lfs\n"
-        "  is required when the selected content uses Git LFS.\n"
+        "  is required only when the selected content uses Git LFS.\n"
         "\n"
         "  Each download first checks GitHub CLI login and Git's credential-helper\n"
         "  configuration. A missing or unverifiable setup prints an advisory\n"
