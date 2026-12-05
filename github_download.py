@@ -1161,7 +1161,7 @@ def main(argv=None):
             "    %(prog)s REPO src/my-package --use-gh\n"
             "\n"
             "  A selected path that starts with a dash:\n"
-            "    %(prog)s --output dotted --no-zip -- REPO .secret-file\n"
+            "    %(prog)s --output out --no-zip -- REPO -notes.txt\n"
             "\n"
             "  One-time GitHub credential setup:\n"
             "    %(prog)s --setup-git\n"
