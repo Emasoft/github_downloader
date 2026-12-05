@@ -4,7 +4,7 @@ title: Plan releases from a published tag range with git-cliff
 column: todo
 status: tasked
 created: 2026-12-05T07:24:15+0100
-updated: 2026-12-05T07:24:15+0100
+updated: 2026-12-05T11:21:10+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: infra
@@ -21,6 +21,7 @@ approval-datetime: 2026-12-05T07:24:15+0100
 
 ## Scope
 Add a release-scope planner that prepares and verifies release notes from a committed tag range with the pinned git-cliff version and repository configuration. Planning and verification do not create tags or publish releases. This does not close TRDD-A05MI7SP, which owns commit-time version and changelog preparation and hook verification.
+Maintainer implementation decision, 2026-12-05: the initial release planner runs on macOS arm64 with Apple Command Line Tools Git and the SHA-256-pinned official git-cliff archive. This is a release-host requirement only; downloader and CI platform support are unchanged. Release verification must pass on the maintainer host before promotion. The caller verifies the latest applicable published baseline against GitHub; the offline planner verifies its local tag and ancestry and rejects a missing baseline.
 
 ## Acceptance criteria
 - [ ] Select the latest published release tag reachable from the candidate commit. Ignore unpublished and unreachable tags; verify the selected tag resolves to an ancestor and define the first-release case explicitly. Fail closed if publication status or ancestry cannot be verified.
