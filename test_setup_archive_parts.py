@@ -497,7 +497,7 @@ class ArchiveTests(unittest.TestCase):
         )
         self.assertIn(f"Export kept: {folder}", error)
         self.assertEqual(unlinks, [stage])
-        self.assertTrue(os.path.samefile(stage, archive))
+        self.assertTrue(stage.samefile(archive))
         self._assert_published_zip(archive)
 
     def test_git_metadata_is_excluded_but_git_source_files_remain(self):
