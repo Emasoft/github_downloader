@@ -40,7 +40,7 @@ MAX_DESTINATION_NAME_BYTES = 255
 # emitted argv identical and removes that finding. Do not inline it back.
 GH_CREDENTIAL_HELPER = "gh auth git-credential"
 # Reported by --version. Keep in step with project.version in pyproject.toml.
-PROGRAM_VERSION = "0.2.1"
+PROGRAM_VERSION = "1.0.0"
 
 
 class DownloadError(RuntimeError):
