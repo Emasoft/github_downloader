@@ -1612,7 +1612,7 @@ def create_zip(destination, file_modes=None):
         raise FileExistsError(f"ZIP destination already exists: {archive_path}")
 
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}-", suffix=".zip.tmp", dir=destination.parent
+        prefix=".ghd-", suffix=".zip.tmp", dir=destination.parent
     )
     os.close(descriptor)
     temporary_path = Path(temporary_name)
