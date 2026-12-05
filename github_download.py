@@ -908,10 +908,10 @@ def create_file_atomically(target, permissions, fill):
             os.fsync(output.fileno())
         finally:
             output.close()
-        os.chmod(temporary, permissions)
-        # From here the temporary file is complete, so cleanup must not run:
-        # a failed publish must not delete a name it may already own.
-        os.replace(temporary, target)
+        temporary.chmod(permissions)
+        # Keep cleanup armed until replacement succeeds. If replacement fails,
+        # the exception handler still needs the temporary path to remove it.
+        temporary.replace(target)
         temporary = None
     except BaseException:
         if temporary is not None:
@@ -1548,9 +1548,7 @@ def create_zip(destination, file_modes=None):
                 # disk. Windows reports no Unix bits (its directories come back
                 # as 0o666), so a mode with no execute bit falls back to 0o755
                 # rather than producing folders that cannot be entered.
-                directory_permissions = stat.S_IMODE(
-                    os.stat(current, follow_symlinks=False).st_mode
-                )
+                directory_permissions = stat.S_IMODE(Path(current).lstat().st_mode)
                 if not directory_permissions & 0o111:
                     directory_permissions = 0o755
                 directory_info.external_attr = (
@@ -1797,8 +1795,8 @@ def hydrate_lfs_pointer(
                 f"Git LFS output failed size verification: {repository_path}"
             )
         if permissions is not None:
-            os.chmod(temporary, permissions)
-        os.replace(temporary, destination)
+            temporary.chmod(permissions)
+        temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
     return size
