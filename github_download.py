@@ -771,6 +771,12 @@ def write_export(
         # The report line is written inside the guard below, so a file that
         # fails still shows its own path before the error escapes.
         try:
+            # This fresh staging tree has one writer. This check is not a
+            # concurrent no-clobber primitive.
+            if target.exists() or target.is_symlink():
+                raise DownloadError(
+                    f"Export target already exists: {target.absolute()}"
+                )
             size = int(repository.read(["cat-file", "-s", node.oid]))
             if size < 1024:
                 data = repository.blob(node.oid)
@@ -897,7 +903,7 @@ def create_file_atomically(target, permissions, fill):
     ``fill`` receives the open binary file and writes the content.
     """
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{target.name}-", suffix=".part", dir=target.parent
+        prefix=".ghd-", suffix=".part", dir=target.parent
     )
     temporary = Path(temporary_name)
     try:
@@ -1905,7 +1911,7 @@ def hydrate_lfs_pointer(
     # matches. A failed or truncated transfer therefore cannot replace
     # existing data, and a verified file never appears before it is complete.
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}-", suffix=".part", dir=destination.parent
+        prefix=".ghd-", suffix=".part", dir=destination.parent
     )
     temporary = Path(temporary_name)
     try:
