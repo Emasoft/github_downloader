@@ -1833,7 +1833,7 @@ class _WindowsZipAPI:
         # GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, NORMAL.
         return self._open(file, 0xC0010000, 0, 1, 0x80)
 
-    def publish(self, handle, parent, leaf):
+    def publish(self, handle, target):
         ct = self.ct
         types = self.types
 
@@ -1845,13 +1845,15 @@ class _WindowsZipAPI:
                 ("FileName", types.WCHAR * 1),
             )
 
-        encoded = leaf.encode("utf-16-le")
+        # Win32 documents a full destination path with a NULL RootDirectory.
+        # With a stable namespace, that path names a child of the held parent.
+        encoded = str(target).encode("utf-16-le")
         offset = RenameInfo.FileName.offset
         size = max(ct.sizeof(RenameInfo), offset + len(encoded) + 2)
         buffer = ct.create_string_buffer(size)
         info = RenameInfo.from_buffer(buffer)
         info.Flags = 0  # Do not replace an occupied target.
-        info.RootDirectory = parent
+        info.RootDirectory = None
         info.FileNameLength = len(encoded)  # Exclude the zero terminator.
         ct.memmove(ct.addressof(info) + offset, encoded, len(encoded))
         if self.set_info(handle, 3, buffer, size):
@@ -1919,7 +1921,7 @@ def _create_windows_zip(destination, file_modes):
             target = _zip_candidate(destination, number)
             validate_output_component(target.name, windows=True)
             uncertain = True
-            if api.publish(handle, parent, target.name):
+            if api.publish(handle, target):
                 published = True
                 break
             target = None
@@ -2421,10 +2423,13 @@ def _remove_verified_zip_export(
         try:
             destination.rename(detached)
         except PermissionError:
-            # Darwin can require write access on a directory to change its
-            # parent. Validate the public tree before granting just its root
-            # owner access; still validate again after the move.
-            if sys.platform != "darwin" or root_identity.st_mode & stat.S_IWUSR:
+            # Darwin and Linux can require write access on a directory to
+            # change its parent. Validate the public tree before granting just
+            # its root owner access; still validate again after the move.
+            if (
+                sys.platform not in ("darwin", "linux")
+                or root_identity.st_mode & stat.S_IWUSR
+            ):
                 raise
             _compare_zip_cleanup_tree(
                 destination,
