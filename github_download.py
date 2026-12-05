@@ -989,39 +989,6 @@ def archive_requested(no_zip, zip_only):
     return zip_only or not no_zip
 
 
-def sweep_stale_workspaces(parent):
-    """Remove workspace directories a killed run left behind.
-
-    A workspace name carries the creating process id. A directory is removed
-    only when that process is gone, because two runs may legitimately share a
-    parent: removing a live one would corrupt the run that owns it.
-    """
-    try:
-        entries = list(parent.iterdir())
-    except OSError:
-        return
-    for entry in entries:
-        if not entry.name.startswith(WORKSPACE_PREFIX) or not entry.is_dir():
-            continue
-        remainder = entry.name[len(WORKSPACE_PREFIX) :]
-        number, _, _ = remainder.partition("-")
-        if not number.isdigit():
-            continue
-        pid = int(number)
-        if pid == os.getpid():
-            continue
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            pass
-        except (PermissionError, OSError):
-            # The process exists and belongs to someone else.
-            continue
-        else:
-            continue
-        shutil.rmtree(entry, ignore_errors=True)
-
-
 def download_repo(
     url,
     paths,
@@ -1048,7 +1015,6 @@ def download_repo(
         raise FileExistsError(f"ZIP destination already exists: {archive_path}")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    sweep_stale_workspaces(destination.parent)
     with tempfile.TemporaryDirectory(
         prefix=f"{WORKSPACE_PREFIX}{os.getpid()}-", dir=destination.parent
     ) as temporary:
