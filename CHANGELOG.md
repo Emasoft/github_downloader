@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.1
+- pin installation to verified v1.0.0 bytes
+- record release gate verification lessons
+- correct four task cards after review (TRDD-XYU4I9JU, TRDD-VSNPQNK8, TRDD-K9UFC2SM, TRDD-8IIROU4I)
+- cover LFS staging cleanup when publication fails (TRDD-0TGU9F6R)
+- close four verified task cards; record progress on three (TRDD-0TGU9F6R, TRDD-NJA0YV2T, TRDD-6SFS1E4H, TRDD-Y5A8LZZR, TRDD-0H11IBSQ, TRDD-9X0ZQCYT, TRDD-8XYBXJAC)
+
 ## v1.0.0
 - complete and restructure the --help page
 - document argv quoting rules and every option spelling
