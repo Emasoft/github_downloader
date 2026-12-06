@@ -162,6 +162,33 @@ class LFSChecks(unittest.TestCase):
         self.assertTrue(staging_paths[0].is_file())
         self.assertEqual(staging_paths[0].read_bytes(), sentinel)
 
+    def test_bare_smudge_removes_staging_file_when_replace_fails(self):
+        # TRDD-0TGU9F6R: cleanup is disarmed only after a successful replace,
+        # so a failed publication must still remove the task-owned staging file.
+        bare = self.make_bare("failed-replace")
+        destination = self.work / "restored-failed-replace.bin"
+        staging_paths = []
+        original_replace = Path.replace
+
+        def replace(source, target):
+            if Path(target) != destination:
+                return original_replace(source, target)
+            staging_paths.append(Path(source))
+            self.assertEqual(Path(source).read_bytes(), self.payload)
+            raise OSError("forced replace failure")
+
+        with (
+            patch.object(Path, "replace", replace),
+            self.assertRaisesRegex(OSError, "forced replace failure"),
+        ):
+            hydrate_lfs_pointer(
+                bare, self.pointer, "selected.bin", destination, env=self.env
+            )
+
+        self.assertEqual(len(staging_paths), 1)
+        self.assertFalse(staging_paths[0].exists())
+        self.assertFalse(destination.exists())
+
     def test_exclusion_and_skip_settings_cannot_leave_pointer(self):
         bare = self.make_bare("excluded")
         self.git(bare, "config", "lfs.fetchinclude", "not-this-file")
