@@ -4,7 +4,7 @@ title: Restore committed pathlib gate for ZIP identity assertion
 column: todo
 status: tasked
 created: 2026-12-05T11:53:20+0100
-updated: 2026-12-05T11:53:20+0100
+updated: 2026-12-05T21:53:11+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: bugfix
@@ -24,3 +24,7 @@ Exact candidate 6a92c01 fails the committed pathlib gate with PTH121 in the ZIP 
 ## Approval log
 
 - 2026-12-05T11:53:20+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+
+## Evidence
+
+Commit b0abfca uses stage.samefile(archive), preserving inode identity. Pre-push QA on b0abfca and 7460625 passed the pathlib gate and archive suite. Confirm baseline parity and terminal transition eligibility before closure.

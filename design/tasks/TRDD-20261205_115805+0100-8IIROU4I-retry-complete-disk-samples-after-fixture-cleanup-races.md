@@ -4,7 +4,7 @@ title: Retry complete disk samples after fixture cleanup races
 column: todo
 status: tasked
 created: 2026-12-05T11:58:05+0100
-updated: 2026-12-05T11:58:05+0100
+updated: 2026-12-05T21:53:12+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: bugfix
@@ -24,3 +24,7 @@ Exact candidate b0abfcab04d16182525728913e05c76c638a8da8 passed its nine pre-sui
 ## Approval log
 
 - 2026-12-05T11:58:05+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+
+## Evidence
+
+The rerun of b0abfcab04d16182525728913e05c76c638a8da8 passed all eight suites and exited zero. The sampler skipped vanished entries in the same traversal; this does not prove whole-sample retry. Discard transiently failed samples and restart within the original deadline, bounding each attempt by the time remaining. Exit nonzero on nonretryable error, deadline exhaustion without a complete sample, or a complete sample over 4 GB.

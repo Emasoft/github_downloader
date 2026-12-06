@@ -4,7 +4,7 @@ title: Check help option declarations without counting generated examples
 column: todo
 status: tasked
 created: 2026-12-05T11:33:19+0100
-updated: 2026-12-05T11:36:59+0100
+updated: 2026-12-05T21:53:11+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: bugfix
@@ -28,3 +28,4 @@ Exact pre-push candidate 0cc1600 failed test_setup_archive_parts.py:597 because 
 ## Evidence
 
 Correction: the regex matched one declaration and two epilog prose lines, not generated examples.
+Commit 6a92c01 excludes the examples epilog and checks declaration-shaped lines before it. Exact merge 7460625 passed the archive suite and CLI example validation. Before closure, verify declaration-only scope and that the fix did not rely on editing help.
