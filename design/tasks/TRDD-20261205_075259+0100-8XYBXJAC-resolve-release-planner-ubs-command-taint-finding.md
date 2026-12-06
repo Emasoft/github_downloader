@@ -4,7 +4,7 @@ title: Resolve release planner UBS command taint finding
 column: todo
 status: tasked
 created: 2026-12-05T07:52:59+0100
-updated: 2026-12-05T07:52:59+0100
+updated: 2026-12-06T11:55:38+0100
 current-owner: main-agent@github_downloader
 created-by: main-agent@github_downloader
 task-type: security
@@ -29,3 +29,7 @@ Reported scanner result: UBS exit 1, `python.taint.command`, at `scripts/release
 ## Approval log
 
 - 2026-12-05T07:52:59+0100 — MANDATE issued by main-agent@github_downloader (min-approval-requirement: none). Pre-approved: issuer authority >= required approver. No approval request was sent.
+
+## Evidence
+
+2026-12-06: every subprocess argv[0] in scripts/release_plan.py is absolute or pinned (/bin/ls, /usr/bin/codesign, the fixed Apple Git path, the SHA-256-checked git-cliff staged under the private root, and sys.executable after an is_absolute() check); child processes get PATH=/usr/bin:/bin. Not yet traced: where tag, SHA and path arguments come from, and whether any other release entry point exists, so criterion 1 stays open. Criterion 2 is not met for v1.0.0: no UBS record from before that tag exists. ubs scripts/release_plan.py --fail-on-warning exited 0 on 2026-12-06 on bytes identical to v1.0.0.
